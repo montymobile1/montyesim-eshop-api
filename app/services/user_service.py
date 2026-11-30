@@ -34,7 +34,8 @@ from app.services.bundle_service import BundleService
 from app.services.currency_service import CurrencyService
 from app.services.order_refund_service import OrderRefundService, RefundResult
 from app.services import link_aja_status_on_read
-from app.services.integration.link_aja import LinkAjaPaymentRequest, embed_order_data
+from app.services.integration.link_aja import LinkAjaPaymentRequest, embed_order_data, embed_top_up_iccid, \
+    read_top_up_iccid
 from app.services.promotion_service import PromotionService
 from app.services.task_executor import TaskExecutor
 from app.services.user_wallet_service import UserWalletService
@@ -214,6 +215,16 @@ class UserBundleService:
                 request=request,
                 iccid=assign_top_up_request.iccid,
                 x_currency=x_currency
+            )
+
+        # LinkAja only while LINKAJA_ENABLED is on; with the flag off a LinkAja
+        # top-up falls through to INVALID_PAYMENT_TYPE exactly as before.
+        elif payment_type == PaymentTypeEnum.LINK_AJA and self.__link_aja_service.is_enabled():
+            return await self.__handle_link_aja_payment(
+                user=user,
+                order=order,
+                bundle=bundle,
+                top_up_iccid=assign_top_up_request.iccid
             )
 
         else:
@@ -508,7 +519,7 @@ class UserBundleService:
             raise CustomException(code=400, name=f"{ErrorMessages.ORDER_}{user_order.order_status.upper()}",
                                   details=ErrorMessages.ORDER_FAILED)
         profiles = self.__user_profile_repo.select(tables={DatabaseTables.TABLE_USER_PROFILE_BUNDLE: "*"},
-                                                   where={"user_id": user.id, "user_order_id": order_id})
+                                                   where=self.__esim_by_order_lookup(user_order, user))
         if len(profiles) == 0:
             raise CustomException(code=404, name=ErrorMessages.USER_PROFILE_NOT_FOUND,
                                   details=ErrorMessages.ORDER_NOT_FOUND)
@@ -534,6 +545,20 @@ class UserBundleService:
             amount = float(history.bundle.original_price * rate) + float((order.tax_amount / 100) * rate)
             history.bundle.price_display = f"{round(amount, 2)} {x_currency}"
         return ResponseHelper.success_data_response(bundle, 0)
+
+    @staticmethod
+    def __esim_by_order_lookup(user_order: UserOrderModel, user: UserModel) -> dict:
+        """Which profile `get_user_esim_by_order_id` reads for an order.
+
+        A profile row belongs to the order that bought the eSIM, so a top-up order
+        has none of its own. For a LinkAja top-up the eSIM is found by the iccid
+        stored on the order when it was created (an unknown iccid matches nothing,
+        hence the 404). Every other order keeps the original lookup.
+        """
+        if (user_order.payment_type == PaymentTypeEnum.LINK_AJA
+                and user_order.order_type == UserOrderType.BUNDLE_TOP_UP):
+            return {"user_id": user.id, "iccid": read_top_up_iccid(user_order.bundle_data) or ""}
+        return {"user_id": user.id, "user_order_id": user_order.id}
 
     async def get_order_history(self, user_id: str, page_index: int, page_size: int, x_currency: str,
                                 accept_language: str = "en") -> Response[List[UserOrderHistoryResponse]]:
@@ -755,8 +780,8 @@ class UserBundleService:
             raise CustomException(code=400, name=ErrorMessages.REQUEST_FAILED,
                                   details=f"Error while creating order: {e}")
 
-    async def __handle_link_aja_payment(self, user: UserModel, order: UserOrderModel,
-                                        bundle: BundleDTO) -> Response[PaymentIntentResponse]:
+    async def __handle_link_aja_payment(self, user: UserModel, order: UserOrderModel, bundle: BundleDTO,
+                                        top_up_iccid: Optional[str] = None) -> Response[PaymentIntentResponse]:
         """Initiate a LinkAja payment for an already-created pending order.
 
         Orchestration only: this method decides *what* happens, while every
@@ -770,6 +795,11 @@ class UserBundleService:
 
         Nothing is provisioned here. The order stays `pending` until a verified
         LinkAja callback confirms payment success.
+
+        For a bundle top-up `top_up_iccid` is the eSIM to top up. It must be one
+        of the user's eSIMs (checked before anything is sent to LinkAja, so a
+        customer is never charged for a top-up that cannot be delivered) and is
+        stored on the order with the quote, for provisioning once paid.
         """
         logger.info(f"handle_link_aja_payment request for order {order.id} user {user.id}")
 
@@ -782,6 +812,14 @@ class UserBundleService:
                                                    "order_status": OrderStatusEnum.FAILURE})
             self.__link_aja_service.ensure_enabled()
 
+        if top_up_iccid is not None and not self.__user_profile_repo.get_first_by(
+                {"user_id": user.id, "iccid": top_up_iccid}):
+            logger.warning(f"rejecting LinkAja top-up order {order.id}: the iccid is not one of the user's eSIMs")
+            self.__user_order_repo.update_by(where={"id": order.id},
+                                             data={"payment_status": OrderStatusEnum.FAILURE,
+                                                   "order_status": OrderStatusEnum.FAILURE})
+            raise BadRequestException(details="This ICCID is not linked to this user")
+
         amount_minor_units = int(order.modified_amount if order.modified_amount is not None else order.amount)
         config = self.__link_aja_service.config
 
@@ -793,6 +831,8 @@ class UserBundleService:
         quote = self.__link_aja_service.quote_amount(amount_minor_units, order.currency)
         try:
             bundle_data = embed_order_data(order.bundle_data, quote)
+            if top_up_iccid is not None:
+                bundle_data = embed_top_up_iccid(bundle_data, top_up_iccid)
         except ValueError as exc:
             raise CustomException(code=400, name=ErrorMessages.REQUEST_FAILED,
                                   details=f"Order {order.id} cannot carry the LinkAja amount: {exc}") from exc
