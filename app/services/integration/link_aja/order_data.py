@@ -23,6 +23,13 @@ Once the order is paid, LinkAja's `approvalCode` is added under the same key.
 A refund (§4.5) cannot be requested without it, and LinkAja may return it only
 on a later inquiry, so it is written separately from the quote
 (`with_approval_code`) and never overwritten once set.
+
+A LinkAja bundle top-up also needs the target eSIM's iccid at provisioning
+time (`BundleService.top_up_bundle`). The Stripe flow carries it in
+payment-intent metadata; a LinkAja order has nowhere else to keep it, so it is
+stored next to the quote under its own reserved key (`TOP_UP_DATA_KEY`),
+written in the same update as the quote, before LinkAja is called. Only
+LinkAja top-up orders ever carry it.
 """
 
 import json
@@ -32,6 +39,10 @@ from pydantic import BaseModel, ConfigDict
 
 #: Reserved key inside the order's `bundle_data` JSON object.
 ORDER_DATA_KEY = "linkaja_payment"
+
+#: Reserved key inside the order's `bundle_data` JSON object for what a LinkAja
+#: top-up needs at provisioning time (the target eSIM's iccid).
+TOP_UP_DATA_KEY = "linkaja_top_up"
 
 #: `user_order` columns written by the atomic pending -> success claim of a LinkAja
 #: order. Provisioning must never write them back from an in-memory order, or a
@@ -101,3 +112,28 @@ def read_order_data(bundle_data: Optional[str]) -> Optional[LinkAjaOrderData]:
         return LinkAjaOrderData.model_validate(snapshot[ORDER_DATA_KEY])
     except ValueError:
         return None
+
+
+def embed_top_up_iccid(bundle_data: Optional[str], iccid: str) -> str:
+    """Return `bundle_data` with the top-up target `iccid` under `TOP_UP_DATA_KEY`.
+
+    Every other key (the bundle snapshot, the quote) is kept as is. Raises
+    `ValueError` if `bundle_data` is not a JSON object or `iccid` is empty,
+    because then the top-up could not be provisioned once paid.
+    """
+    if not iccid or not iccid.strip():
+        raise ValueError("a LinkAja top-up needs the iccid of the eSIM to top up")
+    snapshot = _load_object(bundle_data)
+    if snapshot is None:
+        raise ValueError("order bundle_data is not a JSON object; cannot embed the top-up iccid")
+    snapshot[TOP_UP_DATA_KEY] = {"iccid": iccid.strip()}
+    return json.dumps(snapshot)
+
+
+def read_top_up_iccid(bundle_data: Optional[str]) -> Optional[str]:
+    """The stored top-up iccid, or None when absent or unreadable."""
+    snapshot = _load_object(bundle_data)
+    if not snapshot or not isinstance(snapshot.get(TOP_UP_DATA_KEY), dict):
+        return None
+    iccid = snapshot[TOP_UP_DATA_KEY].get("iccid")
+    return iccid if isinstance(iccid, str) and iccid else None

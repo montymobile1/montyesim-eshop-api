@@ -86,6 +86,7 @@ from app.services.integration.link_aja import (
     LinkAjaStatusResult,
     is_provisioning_status,
     read_order_data,
+    read_top_up_iccid,
     with_approval_code,
 )
 from app.services.task_executor import TaskExecutor
@@ -577,18 +578,22 @@ class LinkAjaCallbackService:
                 payment_type=PaymentTypeEnum.LINK_AJA)
 
         if order.order_type == UserOrderType.BUNDLE_TOP_UP:
-            # Top-ups are not enabled for LinkAja (see the report). Beyond the
-            # business decision there is a concrete blocker: `top_up_bundle`
-            # needs an `iccid`, which the Stripe flow carries in payment-intent
-            # metadata and which `user_order` has no column for. Enabling LinkAja
-            # top-ups requires deciding how the iccid is carried through the
-            # provider round-trip. Failing loudly rather than provisioning wrongly.
-            logger.error(f"[LinkAja] top-up order {order.id} reached provisioning but LinkAja "
-                         f"top-ups are not supported")
-            raise CustomException(
-                code=503, name=ErrorMessages.LINKAJA_NOT_CONFIGURED,
-                details="LinkAja top-up provisioning is not supported: the iccid carrier for a "
-                        "LinkAja top-up round-trip has not been specified")
+            # The iccid was stored on the order with the quote, before LinkAja was
+            # called (`embed_top_up_iccid`). Without it the top-up cannot be
+            # addressed: fail loudly (flagged for review by `provision`) rather
+            # than top up the wrong eSIM.
+            iccid = read_top_up_iccid(order.bundle_data)
+            if not iccid:
+                logger.error(f"[LinkAja] top-up order {order.id} is paid but has no stored iccid; "
+                             f"not provisioning, needs manual review")
+                raise CustomException(
+                    code=400, name=ErrorMessages.REQUEST_FAILED,
+                    details=f"LinkAja top-up order {order.id} has no stored iccid to top up")
+            logger.info(f"[LinkAja] provisioning top-up order {order.id}")
+            return await self.__bundle_service.top_up_bundle(
+                bundle=bundle, user_order=order, iccid=iccid, user_id=order.user_id,
+                payment_status=OrderStatusEnum.SUCCESS,
+                payment_type=PaymentTypeEnum.LINK_AJA)
 
         logger.error(f"[LinkAja] order {order.id} has unsupported order_type {order.order_type}")
         raise CustomException(

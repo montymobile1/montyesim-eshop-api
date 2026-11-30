@@ -16,7 +16,8 @@ from app.config.db import OrderStatusEnum, PaymentTypeEnum, UserOrderType
 from app.models.user import UserOrderModel
 from app.schemas.bundle import EsimBundleResponse
 from app.services import link_aja_status_on_read as on_read
-from app.services.integration.link_aja import LinkAjaPaymentStatus, LinkAjaStatusResult, embed_order_data
+from app.services.integration.link_aja import LinkAjaPaymentStatus, LinkAjaStatusResult, embed_order_data, \
+    embed_top_up_iccid
 from app.services.integration.link_aja import LinkAjaOrderData
 from tests.mocks import get_bundle_mock, get_user_model_mock
 
@@ -74,14 +75,17 @@ def _esim_response() -> EsimBundleResponse:
     return EsimBundleResponse.model_validate(fields)
 
 
-def _order(payment_type, payment_status, order_status) -> UserOrderModel:
+def _order(payment_type, payment_status, order_status, order_type=UserOrderType.ASSIGN,
+           top_up_iccid=None) -> UserOrderModel:
     bundle_data = get_bundle_mock().model_dump_json()
     if payment_type == PaymentTypeEnum.LINK_AJA:
         bundle_data = embed_order_data(bundle_data, LinkAjaOrderData(
             amount="175840.00", currency="IDR", usd_to_idr_rate="16000", order_amount_minor_units=1099,
             quoted_at="2026-11-18T10:00:00+07:00"))
+    if top_up_iccid is not None:
+        bundle_data = embed_top_up_iccid(bundle_data, top_up_iccid)
     return UserOrderModel(id=ORDER_ID, user_id=USER.id, amount=1099, modified_amount=1099, currency="USD",
-                          bundle_id="B123", order_type=UserOrderType.ASSIGN, payment_type=payment_type,
+                          bundle_id="B123", order_type=order_type, payment_type=payment_type,
                           payment_status=payment_status, order_status=order_status, bundle_data=bundle_data,
                           tax_amount=0)
 
@@ -141,7 +145,8 @@ def call(esim_app, monkeypatch):
                 os.environ.pop("LINKAJA_STATUS_ON_READ_ENABLED", None)
             response = TestClient(esim_app, raise_server_exceptions=False).get(
                 PATH, headers={"x-device-id": "device-1"})
-        return SimpleNamespace(response=response, inquiry=inquiry, checker=checker_spy, repo=repo)
+        return SimpleNamespace(response=response, inquiry=inquiry, checker=checker_spy, repo=repo,
+                               profiles=service._UserBundleService__user_profile_repo)
 
     yield _call
     esim_app.dependency_overrides.pop(bearer_token_anonymous, None)
@@ -354,3 +359,79 @@ def test_status_on_read_flag_defaults_to_off(value, enabled):
     env = {} if value is None else {"LINKAJA_STATUS_ON_READ_ENABLED": value}
     with patch.dict(os.environ, env, clear=True):
         assert on_read.is_status_on_read_enabled() is enabled
+
+
+# ---------------------------------------------------------------------------
+# Top-up orders
+# ---------------------------------------------------------------------------
+
+ICCID = "8900000000000000001"
+
+
+def _top_up(payment_type, payment_status, order_status, iccid=ICCID):
+    return _order(payment_type, payment_status, order_status, order_type=UserOrderType.BUNDLE_TOP_UP,
+                  top_up_iccid=iccid if payment_type == PaymentTypeEnum.LINK_AJA else None)
+
+
+def _profile_lookup(result) -> dict:
+    return result.profiles.select.call_args.kwargs["where"]
+
+
+@pytest.mark.parametrize("env", [FLAG_ON, *FLAGS_OFF])
+def test_link_aja_top_up_paid_and_provisioned_reads_the_esim_by_its_stored_iccid(call, env):
+    """A top-up order owns no profile row: the eSIM is found by the iccid stored on the order."""
+    result = call(_top_up(PaymentTypeEnum.LINK_AJA, OrderStatusEnum.SUCCESS, OrderStatusEnum.SUCCESS), env)
+
+    assert result.response.status_code == 200
+    assert result.response.json()["data"]["iccid"] == ICCID
+    assert _profile_lookup(result) == {"user_id": USER.id, "iccid": ICCID}
+    result.inquiry.assert_not_called()
+
+
+def test_link_aja_top_up_without_a_stored_iccid_matches_no_esim(call):
+    result = call(_top_up(PaymentTypeEnum.LINK_AJA, OrderStatusEnum.SUCCESS, OrderStatusEnum.SUCCESS, iccid=None),
+                  FLAG_ON)
+    assert _profile_lookup(result) == {"user_id": USER.id, "iccid": ""}
+
+
+def test_link_aja_top_up_paid_per_inquiry_is_claimed_once_and_reported_as_being_prepared(call):
+    from app.services.link_aja_callback_service import LinkAjaCallbackService
+
+    executor = MagicMock()
+    executor.add_task.return_value = True
+    repo = MagicMock()
+    repo.update_by.return_value = [{"id": ORDER_ID}]
+    callbacks = LinkAjaCallbackService(user_order_repo=repo, bundle_service=MagicMock(), task_executor=executor)
+
+    result = call(_top_up(PaymentTypeEnum.LINK_AJA, OrderStatusEnum.PENDING, OrderStatusEnum.PENDING), FLAG_ON,
+                  inquiry=AsyncMock(return_value=_status(LinkAjaPaymentStatus.SUCCESS)), callback_service=callbacks)
+
+    assert result.response.status_code == 202
+    assert result.response.json()["developerMessage"] == "ORDER_PENDING"
+    claim = repo.update_by.call_args.kwargs
+    assert claim["where"] == {"id": ORDER_ID, "payment_status": OrderStatusEnum.PENDING}
+    executor.add_task.assert_called_once()
+
+
+def test_link_aja_top_up_still_pending_gets_a_retryable_202(call):
+    result = call(_top_up(PaymentTypeEnum.LINK_AJA, OrderStatusEnum.PENDING, OrderStatusEnum.PENDING), FLAG_ON,
+                  inquiry=AsyncMock(return_value=_status(LinkAjaPaymentStatus.PENDING)))
+    assert result.response.status_code == 202
+    assert result.response.json()["developerMessage"] == "PAYMENT_PENDING"
+
+
+@pytest.mark.parametrize("env", [FLAG_ON, *FLAGS_OFF])
+@pytest.mark.parametrize("payment_status, order_status", STATES)
+@pytest.mark.parametrize("payment_type", NON_LINK_AJA)
+def test_other_top_ups_are_byte_identical_and_keep_the_order_lookup(call, payment_type, payment_status,
+                                                                    order_status, env):
+    reference = call(_top_up(payment_type, payment_status, order_status),
+                     {"LINKAJA_ENABLED": "false", "LINKAJA_STATUS_ON_READ_ENABLED": "false"})
+    result = call(_top_up(payment_type, payment_status, order_status), env)
+
+    assert result.response.status_code == reference.response.status_code
+    assert result.response.content == reference.response.content
+    if result.profiles.select.called:
+        assert _profile_lookup(result) == {"user_id": USER.id, "user_order_id": ORDER_ID}
+    result.inquiry.assert_not_called()
+    result.checker.assert_not_called()

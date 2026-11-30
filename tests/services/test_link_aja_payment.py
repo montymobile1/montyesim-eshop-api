@@ -59,14 +59,18 @@ from app.services.integration.link_aja import (
     LinkAjaProviderException,
     LinkAjaService,
     ORDER_DATA_KEY,
+    TOP_UP_DATA_KEY,
+    LinkAjaStatusResult,
     TokenCache,
     embed_order_data,
+    embed_top_up_iccid,
     frontend_return_url,
     is_link_aja_enabled,
     is_provisioning_status,
     map_provider_status,
     notify_url_for_order,
     read_order_data,
+    read_top_up_iccid,
     reset_token_caches,
 )
 from app.schemas.home import BundleDTO
@@ -705,6 +709,10 @@ def test_no_provider_endpoint_path_is_hardcoded_in_the_package():
 @pytest.fixture
 def service_and_mocks():
     """A UserBundleService with every collaborator mocked out."""
+    return _build_service_and_mocks()
+
+
+def _build_service_and_mocks():
     from app.services.user_service import UserBundleService
 
     with patch("app.services.user_service.esim_hub_service_instance"), \
@@ -945,21 +953,208 @@ async def test_unknown_payment_type_still_raises_invalid_payment_type(service_an
     assert exc.value.name == ErrorMessages.INVALID_PAYMENT_TYPE
 
 
+# --- bundle top-up with LinkAja ----------------------------------------------
+
+_TOP_UP_ICCID = "8900000000000000001"
+
+
+async def _assign_top_up(service, payment_type="LinkAja", iccid=_TOP_UP_ICCID):
+    return await service.assign_top_up(
+        user=get_user_model_mock(),
+        assign_top_up_request=AssignTopUpRequest(iccid=iccid, bundle_code="B123", payment_type=payment_type),
+        device_id="d1", request=MagicMock(), x_currency="USD", locale="en")
+
+
+def _top_up_order(m):
+    """What `assign_top_up` persists: the same order as the fixture, typed as a top-up."""
+    m["order"].order_type = UserOrderType.BUNDLE_TOP_UP
+    m["order"].payment_type = PaymentTypeEnum.LINK_AJA
+    return m["order"]
+
+
+@pytest.mark.parametrize("config", [LinkAjaConfig(enabled=False), None])
 @pytest.mark.asyncio
-async def test_link_aja_top_up_is_rejected_pending_documented_support(service_and_mocks):
-    """LinkAja top-ups are not in scope: the top-up dispatcher is unchanged and a
-    LinkAja top-up falls through to the existing INVALID_PAYMENT_TYPE guard."""
+async def test_link_aja_top_up_with_the_flag_off_is_todays_invalid_payment_type(service_and_mocks, config):
+    """LINKAJA_ENABLED off (explicitly or unset): exactly today's behaviour - the
+    order is created as before, then INVALID_PAYMENT_TYPE; LinkAja is never reached."""
     service, m = service_and_mocks
-    _install_link_aja(service, _full_config())
+    create_payment = AsyncMock(side_effect=AssertionError("LinkAja must not be called"))
+    if config is not None:
+        _install_link_aja(service, config, create_payment=create_payment)
+    else:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LINKAJA_ENABLED", None)
+            _install_link_aja(service, LinkAjaConfig.from_env(), create_payment=create_payment)
 
     with pytest.raises(CustomException) as exc:
-        await service.assign_top_up(
-            user=get_user_model_mock(),
-            assign_top_up_request=AssignTopUpRequest(iccid="8910", bundle_code="B123",
-                                                     payment_type="LinkAja"),
-            device_id="d1", request=MagicMock(), x_currency="USD", locale="en")
+        await _assign_top_up(service)
+
     assert exc.value.name == ErrorMessages.INVALID_PAYMENT_TYPE
+    assert exc.value.details == "Payment type LinkAja is not supported"
+    m["order_repo"].create.assert_called_once()
+    m["order_repo"].update_by.assert_not_called()
+    create_payment.assert_not_called()
     m["bundle_service"].top_up_bundle.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_link_aja_top_up_creates_the_payment_like_assign_and_returns_payment_url(service_and_mocks):
+    service, m = service_and_mocks
+    _top_up_order(m)
+    create_payment = AsyncMock(return_value=LinkAjaPaymentResult(
+        provider_reference="LA-TXN-9", payment_url="https://linkaja.invalid/pay/9",
+        status=LinkAjaPaymentStatus.PENDING))
+    _install_link_aja(service, _full_config(), create_payment=create_payment)
+
+    response = await _assign_top_up(service)
+
+    created = m["order_repo"].create.call_args.args[0]
+    assert created["order_type"] == UserOrderType.BUNDLE_TOP_UP
+    assert created["payment_type"] == "LinkAja"
+    sold = m["esim_hub"].get_bundle_by_id.return_value
+    assert created["bundle_data"] == sold.model_dump_json()  # creation itself unchanged
+
+    sent = create_payment.await_args.args[0]
+    assert sent.merchant_order_id == "order-1"
+    assert sent.amount_minor_units == 1099
+    assert sent.notify_url == _NOTIFY_URL
+
+    # Quote and iccid are stored together, in one update, BEFORE the provider call.
+    data_call, reference_call = m["order_repo"].update_by.call_args_list
+    stored = data_call.kwargs["data"]["bundle_data"]
+    assert data_call.kwargs["where"] == {"id": "order-1"} and set(data_call.kwargs["data"]) == {"bundle_data"}
+    assert read_order_data(stored).amount == "175840.00"
+    assert read_top_up_iccid(stored) == _TOP_UP_ICCID
+    assert BundleDTO.model_validate_json(stored).bundle_code == get_bundle_mock().bundle_code
+    assert reference_call.kwargs == dict(where={"id": "order-1"}, data={"payment_intent_code": "LA-TXN-9"})
+
+    assert response.data.payment_url == "https://linkaja.invalid/pay/9"
+    assert response.data.payment_status == PaymentStatusEnum.PENDING
+    assert response.data.order_id == "order-1"
+    m["bundle_service"].top_up_bundle.assert_not_called()  # nothing provisioned before payment
+
+
+@pytest.mark.asyncio
+async def test_link_aja_top_up_of_an_esim_the_user_does_not_own_is_rejected_before_linkaja(service_and_mocks):
+    """The customer is never charged for a top-up that could not be delivered."""
+    service, m = service_and_mocks
+    _top_up_order(m)
+    create_payment = AsyncMock(side_effect=AssertionError("LinkAja must not be called"))
+    _install_link_aja(service, _full_config(), create_payment=create_payment)
+    profiles = MagicMock()
+    profiles.get_first_by.return_value = None
+    service._UserBundleService__user_profile_repo = profiles
+
+    with pytest.raises(CustomException) as exc:
+        await _assign_top_up(service)
+
+    assert exc.value.code == 400
+    profiles.get_first_by.assert_called_once_with({"user_id": get_user_model_mock().id, "iccid": _TOP_UP_ICCID})
+    m["order_repo"].update_by.assert_called_once_with(
+        where={"id": "order-1"},
+        data={"payment_status": OrderStatusEnum.FAILURE, "order_status": OrderStatusEnum.FAILURE})
+    create_payment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_link_aja_top_up_provider_failure_does_not_provision(service_and_mocks):
+    service, m = service_and_mocks
+    _top_up_order(m)
+    _install_link_aja(service, _full_config(),
+                      create_payment=AsyncMock(side_effect=LinkAjaProviderException(details="down")))
+
+    with pytest.raises(LinkAjaProviderException):
+        await _assign_top_up(service)
+    m["bundle_service"].top_up_bundle.assert_not_called()
+
+
+async def _capture_top_up(service_and_mocks, payment_type, link_aja_config):
+    """Run one Card / Wallet / DCB top-up and return what it persisted and dispatched."""
+    service, m = service_and_mocks
+    handler_name = {"Card": "__handle_card_payment", "Wallet": "__handle_wallet_payment",
+                    "DCB": "__handle_dcb_payment"}[payment_type]
+    handler = AsyncMock(return_value=f"{payment_type}-response")
+    setattr(service, f"_UserBundleService{handler_name}", handler)
+    link_aja = _install_link_aja(service, link_aja_config,
+                                 create_payment=AsyncMock(side_effect=AssertionError("LinkAja must not be called")))
+    link_aja.quote_amount = MagicMock(side_effect=AssertionError("LinkAja must not be quoted"))
+
+    response = await _assign_top_up(service, payment_type)
+
+    create_data = m["order_repo"].create.call_args.args[0]
+    assert create_data["bundle_data"] == m["esim_hub"].get_bundle_by_id.return_value.model_dump_json()
+    # `request` is the caller's own object passed straight through; every other argument is compared.
+    handler_kwargs = {k: v for k, v in handler.await_args.kwargs.items() if k != "request"}
+    return response, create_data, handler_kwargs, m["order_repo"].update_by.call_args_list
+
+
+@pytest.mark.parametrize("payment_type", ["Card", "Wallet", "DCB"])
+@pytest.mark.asyncio
+async def test_card_wallet_dcb_top_ups_are_identical_with_link_aja_on_or_off(payment_type):
+    """Same order row, same handler call, same response, whether LinkAja is
+    disabled or fully enabled - and LinkAja is never quoted or called."""
+    fixture = _build_service_and_mocks
+    with patch.dict(os.environ, {"LINKAJA_ENABLED": "false"}):
+        off = await _capture_top_up(fixture(), payment_type, LinkAjaConfig(enabled=False))
+    with patch.dict(os.environ, {"LINKAJA_ENABLED": "true"}):
+        on = await _capture_top_up(fixture(), payment_type, _full_config())
+
+    assert off[0] == on[0] == f"{payment_type}-response"
+    assert off[1] == on[1]
+    assert "linkaja" not in on[1]["bundle_data"]
+    assert repr(off[2]) == repr(on[2])
+    assert off[3] == on[3] == []  # no extra order writes
+
+
+def test_wallet_top_up_does_not_accept_link_aja():
+    """Wallet top-up stays Stripe-only: its request has no payment type to choose
+    LinkAja with, and the service has no LinkAja path at all."""
+    import inspect
+
+    from app.schemas.user_wallet import TopUpWalletRequest
+    from app.services import user_wallet_service
+
+    request = TopUpWalletRequest.model_validate({"amount": 10, "payment_type": "LinkAja"})
+    assert request.model_dump() == {"amount": 10.0}
+    source = inspect.getsource(user_wallet_service).lower()
+    assert "linkaja" not in source and "link_aja" not in source
+    assert "create_wallet_top_up_intent" in source
+
+
+@pytest.mark.asyncio
+async def test_wallet_top_up_with_a_link_aja_payment_type_still_goes_to_stripe():
+    from app.schemas.user_wallet import TopUpWalletRequest
+    from app.services.user_wallet_service import UserWalletService
+
+    with patch("app.services.user_wallet_service.UserWalletRepo"), \
+            patch("app.services.user_wallet_service.UserOrderRepo"), \
+            patch("app.services.user_wallet_service.UserWalletTransactionRepo"), \
+            patch("app.services.user_wallet_service.CurrencyService"), \
+            patch("app.services.user_wallet_service.UserRepo"):
+        service = UserWalletService()
+    wallet = MagicMock(id="wallet-1", currency="USD")
+    service._UserWalletService__user_wallet_repo.get_first_by.return_value = wallet
+    service._UserWalletService__top_up_limit_reached = MagicMock(return_value=False)
+    service.exceeds_daily_top_up_limit = MagicMock(return_value=False)
+    order = UserOrderModel(id="wallet-order-1", user_id="user-1", amount=10, currency="USD",
+                           order_type=UserOrderType.WALLET_TOP_UP, bundle_data="-")
+    service._UserWalletService__user_order_repo.create.return_value = order
+    intent = MagicMock(id="pi_1", customer="cus_1", client_secret="sec", livemode=False, amount=1000)
+    tax = MagicMock(tax_amount_exclusive=0)
+
+    with patch("app.services.user_wallet_service.create_wallet_top_up_intent",
+               return_value=(intent, tax)) as stripe_intent, \
+            patch("app.services.user_wallet_service.create_payment_ephemeral", return_value=MagicMock(secret="e")), \
+            patch("app.services.integration.link_aja.service.LinkAjaService.create_payment",
+                  side_effect=AssertionError("LinkAja must not be called")):
+        response = service.top_up_wallet(
+            top_up_request=TopUpWalletRequest.model_validate({"amount": 10, "payment_type": "LinkAja"}),
+            user=get_user_model_mock(), request=MagicMock(), x_currency="USD")
+
+    stripe_intent.assert_called_once()
+    assert response.data.payment_url is None
+    assert "payment_url" not in response.data.model_dump()
+    assert response.data.payment_intent_client_secret == "sec"
 
 
 # ---------------------------------------------------------------------------
@@ -1496,17 +1691,180 @@ async def test_callback_with_mismatched_provider_reference_is_rejected(callback_
     m["bundle_service"].buy_bundle.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_link_aja_top_up_callback_refuses_to_provision(callback_service):
-    """Top-ups are unsupported; provisioning must fail loudly rather than
-    provision a top-up it cannot address (no iccid carrier is specified)."""
-    service, m = callback_service
+def _as_top_up(m, iccid=_TOP_UP_ICCID):
+    """Turn the callback fixture's order into a LinkAja top-up as `assign_top_up` stores it."""
     m["order"].order_type = UserOrderType.BUNDLE_TOP_UP
+    if iccid is not None:
+        m["order"].bundle_data = embed_top_up_iccid(m["order"].bundle_data, iccid)
+    m["bundle_service"].top_up_bundle = AsyncMock(return_value="topped-up")
+    return m["order"]
+
+
+@pytest.mark.asyncio
+async def test_link_aja_top_up_provisions_through_top_up_bundle_with_the_stored_iccid(callback_service):
+    service, m = callback_service
+    order = _as_top_up(m)
+
+    assert await service.provision(order) == "topped-up"
+
+    m["bundle_service"].top_up_bundle.assert_awaited_once()
+    kwargs = m["bundle_service"].top_up_bundle.await_args.kwargs
+    assert kwargs["iccid"] == _TOP_UP_ICCID
+    assert kwargs["user_order"] is order and kwargs["user_id"] == "user-1"
+    assert kwargs["payment_status"] == OrderStatusEnum.SUCCESS
+    assert kwargs["payment_type"] == PaymentTypeEnum.LINK_AJA
+    assert kwargs["bundle"].bundle_code == get_bundle_mock().bundle_code
+    m["bundle_service"].buy_bundle.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_link_aja_top_up_without_a_stored_iccid_is_not_provisioned_and_is_flagged(callback_service):
+    service, m = callback_service
+    order = _as_top_up(m, iccid=None)
+    refunds = MagicMock()
+    service._LinkAjaCallbackService__order_refund_service = refunds
 
     with pytest.raises(CustomException) as exc:
-        await service.provision(m["order"])
-    assert exc.value.name == ErrorMessages.LINKAJA_NOT_CONFIGURED
+        await service.provision(order)
+
+    assert "iccid" in exc.value.details
     m["bundle_service"].top_up_bundle.assert_not_called()
+    m["bundle_service"].buy_bundle.assert_not_called()
+    refunds.flag_hub_failure_for_review.assert_called_once()
+    assert refunds.flag_hub_failure_for_review.call_args.kwargs["payment_type"] == PaymentTypeEnum.LINK_AJA
+
+
+@pytest.mark.asyncio
+async def test_link_aja_top_up_hub_failure_is_flagged_for_review(callback_service):
+    from app.exceptions import HubOrderFailedException
+
+    service, m = callback_service
+    order = _as_top_up(m)
+    failure = HubOrderFailedException("Payment failed", definite=True, reason="Hub refused the top-up")
+    m["bundle_service"].top_up_bundle = AsyncMock(return_value=failure)
+    refunds = MagicMock()
+    service._LinkAjaCallbackService__order_refund_service = refunds
+
+    assert await service.provision(order) is failure
+    refunds.flag_hub_failure_for_review.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_link_aja_top_up_notify_claims_once_and_tops_up_once(callback_service):
+    """Notify: atomic claim, top-up after the acknowledgement, and a second
+    delivery of the same notify never tops up again."""
+    service, m = callback_service
+    _as_top_up(m)
+
+    ack = await service.process_verified_callback(_verified())
+    assert ack.provisioning_scheduled is True
+    claim = m["order_repo"].update_by.call_args.kwargs
+    assert claim["where"] == {"id": "order-1", "payment_status": OrderStatusEnum.PENDING}
+    # The claim keeps the stored iccid next to the approvalCode it adds.
+    assert read_top_up_iccid(claim["data"]["bundle_data"]) == _TOP_UP_ICCID
+    m["bundle_service"].top_up_bundle.assert_not_called()  # not before the ack
+
+    m["executor"].run_all()
+    m["bundle_service"].top_up_bundle.assert_awaited_once()
+    assert m["bundle_service"].top_up_bundle.await_args.kwargs["iccid"] == _TOP_UP_ICCID
+
+    duplicate = await service.process_verified_callback(_verified())
+    assert duplicate.provisioning_scheduled is False
+    m["executor"].tasks.clear()
+    m["executor"].run_all()
+    m["bundle_service"].top_up_bundle.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_link_aja_top_up_claim_lost_to_a_concurrent_notify_does_not_top_up(callback_service):
+    service, m = callback_service
+    _as_top_up(m)
+    m["order_repo"].update_by.return_value = []  # someone else claimed it
+
+    ack = await service.process_verified_callback(_verified())
+
+    assert ack.provisioning_scheduled is False
+    assert m["executor"].tasks == []
+    m["bundle_service"].top_up_bundle.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_link_aja_top_up_is_settled_by_reconciliation_and_return_inquiry_once(callback_service):
+    """The reconciliation job, the return inquiry and status-on-read all settle
+    through `reconcile_from_status`; whichever runs second does nothing."""
+    service, m = callback_service
+    order = _as_top_up(m)
+    status = LinkAjaStatusResult(merchant_order_id="order-1", provider_reference="LA-TXN-9",
+                                 status=LinkAjaPaymentStatus.SUCCESS, approval_code="D60232EF01")
+
+    assert await service.reconcile_from_status(order, status) is True
+    m["executor"].run_all()
+    m["bundle_service"].top_up_bundle.assert_awaited_once()
+    assert m["bundle_service"].top_up_bundle.await_args.kwargs["iccid"] == _TOP_UP_ICCID
+
+    # Second settlement (e.g. the return inquiry after the job): order is no longer pending.
+    m["executor"].tasks.clear()
+    service._LinkAjaCallbackService__link_aja_service.get_payment_status = AsyncMock(return_value=status)
+    assert await service.settle_by_inquiry(order, timeout=1, source="return inquiry") is False
+    assert await service.reconcile_from_status(order, status) is False
+    assert m["executor"].tasks == []
+    m["bundle_service"].top_up_bundle.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_link_aja_top_up_round_trip_from_assign_top_up_to_provisioning(service_and_mocks):
+    """What `assign_top_up` stores is exactly what provisioning reads back."""
+    service, m = service_and_mocks
+    _top_up_order(m)
+    _install_link_aja(service, _full_config(), create_payment=AsyncMock(return_value=LinkAjaPaymentResult(
+        provider_reference="LA-TXN-9", payment_url="https://linkaja.invalid/pay/9",
+        status=LinkAjaPaymentStatus.PENDING)))
+    await _assign_top_up(service)
+    stored = m["order_repo"].update_by.call_args_list[0].kwargs["data"]["bundle_data"]
+
+    callbacks, cm = _make_callback_service()
+    _as_top_up(cm, iccid=None)
+    cm["order"].bundle_data = stored
+    await callbacks.process_verified_callback(_verified())
+    cm["executor"].run_all()
+
+    cm["bundle_service"].top_up_bundle.assert_awaited_once()
+    assert cm["bundle_service"].top_up_bundle.await_args.kwargs["iccid"] == _TOP_UP_ICCID
+
+
+def test_top_up_iccid_is_stored_beside_the_bundle_snapshot_and_quote():
+    snapshot = get_bundle_mock().model_dump_json()
+    with_quote = embed_order_data(snapshot, _stored_quote())
+    stored = embed_top_up_iccid(with_quote, " 8900000000000000001 ")
+
+    assert read_top_up_iccid(stored) == "8900000000000000001"
+    assert read_order_data(stored) == read_order_data(with_quote)
+    loaded = _json.loads(stored)
+    assert loaded[TOP_UP_DATA_KEY] == {"iccid": "8900000000000000001"}
+    assert {k: v for k, v in loaded.items() if k not in (TOP_UP_DATA_KEY, ORDER_DATA_KEY)} == _json.loads(snapshot)
+    assert BundleDTO.model_validate_json(stored) == BundleDTO.model_validate_json(snapshot)
+    # Recording the approvalCode later keeps the iccid.
+    from app.services.integration.link_aja import with_approval_code
+    assert read_top_up_iccid(with_approval_code(stored, "D60232EF01")) == "8900000000000000001"
+
+
+@pytest.mark.parametrize("bundle_data", [None, "", "-", "[]", "not json"])
+def test_top_up_iccid_cannot_be_stored_on_unreadable_bundle_data(bundle_data):
+    with pytest.raises(ValueError):
+        embed_top_up_iccid(bundle_data, "8900")
+    assert read_top_up_iccid(bundle_data) is None
+
+
+@pytest.mark.parametrize("iccid", ["", "   "])
+def test_top_up_iccid_must_not_be_empty(iccid):
+    with pytest.raises(ValueError):
+        embed_top_up_iccid(get_bundle_mock().model_dump_json(), iccid)
+
+
+def test_orders_without_a_top_up_iccid_read_none():
+    assert read_top_up_iccid(get_bundle_mock().model_dump_json()) is None
+    assert read_top_up_iccid(embed_order_data(get_bundle_mock().model_dump_json(), _stored_quote())) is None
+    assert read_top_up_iccid(_json.dumps({TOP_UP_DATA_KEY: {"iccid": 5}})) is None
 
 
 # ---------------------------------------------------------------------------
