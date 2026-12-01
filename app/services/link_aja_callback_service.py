@@ -56,7 +56,7 @@ import asyncio
 import threading
 from datetime import datetime
 from decimal import Decimal
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -315,6 +315,21 @@ class LinkAjaCallbackService:
         if not order:
             return False
         return await self.settle_by_inquiry(order, timeout=config.return_inquiry_timeout, source="return inquiry")
+
+    def top_up_return(self, order_id: str) -> Tuple[bool, Optional[str]]:
+        """`(is_top_up, iccid)` for the GET return redirect.
+
+        Only a LinkAja bundle top-up counts as a top-up here; `iccid` is the one
+        stored on the order when it was created (None when absent or unreadable).
+        Read after `settle_on_return`, so it reflects the order as it is now.
+        May raise if the order cannot be read: the caller falls back to the
+        default return page.
+        """
+        order = self.__user_order_repo.get_by_id(order_id)
+        if (not order or order.payment_type != PaymentTypeEnum.LINK_AJA
+                or order.order_type != UserOrderType.BUNDLE_TOP_UP):
+            return False, None
+        return True, read_top_up_iccid(order.bundle_data)
 
     async def settle_by_inquiry(self, order: UserOrderModel, timeout: float, source: str) -> bool:
         """One Inquiry Status, at most `timeout` seconds, for a pending LinkAja order.

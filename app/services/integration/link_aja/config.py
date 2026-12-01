@@ -53,6 +53,11 @@ NOTIFY_ENDPOINT_FORMS = ("path", "path_query", "full_url")
 # LinkAjaCallbackService.settle_on_return.
 DEFAULT_RETURN_INQUIRY_TIMEOUT = 5.0
 FALSY = ("false", "0", "no", "off")
+
+# How long the payment_url (LinkAja Applink) can be used after creation. The
+# spec fixes it at 5 minutes and LinkAja's create response does not carry it,
+# so it is configuration: sent to clients as `payment_url_expires_in`.
+DEFAULT_PAYMENT_URL_TTL_SECONDS = 300
 DEFAULT_NOTIFY_SIGNATURE_FORMS = "path"
 
 
@@ -74,6 +79,16 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _positive(value: float, default: float) -> float:
+    return value if value > 0 else default
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    """A whole number of seconds > 0; anything else falls back to `default`."""
+    raw = _env(name)
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        return default
     return value if value > 0 else default
 
 
@@ -127,6 +142,13 @@ class LinkAjaConfig:
     # "https://<frontend>/plans?order_id={order_id}". `{order_id}` is replaced
     # with the order id (or removed when the GET has no valid one).
     frontend_return_url: str = ""
+    # Frontend page the customer of a LinkAja TOP-UP lands on, e.g.
+    # "https://<frontend>/esim/{iccid}". `{iccid}` is replaced with the stored
+    # top-up iccid; without one the customer goes to "/esim". Empty = top-ups
+    # use frontend_return_url like every other order (the behaviour before).
+    frontend_top_up_return_url: str = ""
+    # Seconds the payment_url can be used, returned as payment_url_expires_in.
+    payment_url_ttl_seconds: int = DEFAULT_PAYMENT_URL_TTL_SECONDS
     # Not sent to LinkAja by any request; kept for reference only.
     callback_url: str = ""
     success_url: str = ""
@@ -188,6 +210,9 @@ class LinkAjaConfig:
             usd_to_idr_rate=_env("LINKAJA_USD_TO_IDR_RATE"),
             notify_url=_env("LINKAJA_NOTIFY_URL"),
             frontend_return_url=_env("LINKAJA_FRONTEND_RETURN_URL"),
+            frontend_top_up_return_url=_env("LINKAJA_FRONTEND_TOPUP_RETURN_URL"),
+            payment_url_ttl_seconds=_env_positive_int("LINKAJA_PAYMENT_URL_TTL_SECONDS",
+                                                      DEFAULT_PAYMENT_URL_TTL_SECONDS),
             callback_url=_env("LINKAJA_CALLBACK_URL"),
             success_url=_env("LINKAJA_SUCCESS_URL"),
             cancel_url=_env("LINKAJA_CANCEL_URL"),

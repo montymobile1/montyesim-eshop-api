@@ -886,6 +886,7 @@ async def test_successful_initiation_persists_reference_and_returns_payment_url(
 
     # Pending response carrying the redirect target; no provisioning.
     assert response.data.payment_url == "https://linkaja.invalid/pay/9"
+    assert response.data.payment_url_expires_in == 300
     assert response.data.payment_status == PaymentStatusEnum.PENDING
     assert response.data.order_id == "order-1"
     m["bundle_service"].buy_bundle.assert_not_called()
@@ -3948,3 +3949,184 @@ async def test_success_notify_for_a_canceled_order_is_flagged_and_not_provisione
     assert ack.provisioning_scheduled is False
     assert m["executor"].tasks == []
     assert any("needs manual review" in str(c) for c in log.error.call_args_list)
+
+
+# ---------------------------------------------------------------------------
+# Top-up return page (LINKAJA_FRONTEND_TOPUP_RETURN_URL) and payment link TTL
+# (LINKAJA_PAYMENT_URL_TTL_SECONDS)
+# ---------------------------------------------------------------------------
+
+from app.services.integration.link_aja import frontend_top_up_return_url, valid_iccid  # noqa: E402
+
+_TOP_UP_TEMPLATE = "https://esim-shop.invalid/esim/{iccid}"
+
+
+def _return_get_with_top_up(app, params=None, top_up_env=_TOP_UP_TEMPLATE, enabled=False):
+    from fastapi.testclient import TestClient
+
+    with patch.dict(os.environ):
+        os.environ["LINKAJA_FRONTEND_RETURN_URL"] = _FRONTEND_TEMPLATE
+        os.environ["LINKAJA_ENABLED"] = "true" if enabled else "false"
+        if top_up_env is None:
+            os.environ.pop("LINKAJA_FRONTEND_TOPUP_RETURN_URL", None)
+        else:
+            os.environ["LINKAJA_FRONTEND_TOPUP_RETURN_URL"] = top_up_env
+        return TestClient(app).get(_NOTIFY_API_PATH, params=params, follow_redirects=False)
+
+
+@pytest.mark.parametrize("template, iccid, expected", [
+    (_TOP_UP_TEMPLATE, _TOP_UP_ICCID, f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}"),
+    (_TOP_UP_TEMPLATE, f" {_TOP_UP_ICCID} ", f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}"),
+    (_TOP_UP_TEMPLATE, "89000000000000000F", "https://esim-shop.invalid/esim/89000000000000000F"),
+    (_TOP_UP_TEMPLATE, None, "https://esim-shop.invalid/esim"),
+    (_TOP_UP_TEMPLATE, "", "https://esim-shop.invalid/esim"),
+    (_TOP_UP_TEMPLATE, "../admin", "https://esim-shop.invalid/esim"),
+    (_TOP_UP_TEMPLATE, "https://evil.invalid", "https://esim-shop.invalid/esim"),
+    ("https://esim-shop.invalid/esim/{iccid}?lang=id", None, "https://esim-shop.invalid/esim?lang=id"),
+    ("https://esim-shop.invalid/esim?iccid={iccid}", None, "https://esim-shop.invalid/esim"),
+    ("https://esim-shop.invalid/{iccid}", None, "https://esim-shop.invalid/"),
+    ("", _TOP_UP_ICCID, None),
+    ("javascript:alert(1)", _TOP_UP_ICCID, None),
+    ("/esim/{iccid}", _TOP_UP_ICCID, None),
+])
+def test_frontend_top_up_return_url_building(template, iccid, expected):
+    assert frontend_top_up_return_url(template, iccid) == expected
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (_TOP_UP_ICCID, _TOP_UP_ICCID), (None, None), ("", None), ("123", None),
+    ("8900000000000000001/../x", None), ("8900 0000 0000 0000 001", None),
+])
+def test_valid_iccid(raw, expected):
+    assert valid_iccid(raw) == expected
+
+
+def test_new_settings_are_read_from_the_environment():
+    with patch.dict(os.environ, {"LINKAJA_FRONTEND_TOPUP_RETURN_URL": _TOP_UP_TEMPLATE,
+                                 "LINKAJA_PAYMENT_URL_TTL_SECONDS": "120"}):
+        config = LinkAjaConfig.from_env()
+    assert config.frontend_top_up_return_url == _TOP_UP_TEMPLATE
+    assert config.payment_url_ttl_seconds == 120
+
+
+@pytest.mark.parametrize("env", [{}, {"LINKAJA_PAYMENT_URL_TTL_SECONDS": ""},
+                                 {"LINKAJA_PAYMENT_URL_TTL_SECONDS": "0"},
+                                 {"LINKAJA_PAYMENT_URL_TTL_SECONDS": "-5"},
+                                 {"LINKAJA_PAYMENT_URL_TTL_SECONDS": "abc"},
+                                 {"LINKAJA_PAYMENT_URL_TTL_SECONDS": "2.5"}])
+def test_payment_url_ttl_defaults_to_five_minutes(env):
+    with patch.dict(os.environ, env, clear=True):
+        config = LinkAjaConfig.from_env()
+    assert config.payment_url_ttl_seconds == 300
+    assert config.frontend_top_up_return_url == ""
+
+
+def test_get_return_sends_a_top_up_to_its_esim_page():
+    app, m, _ = _notify_app_with(_notify_config())
+    _as_top_up(m)
+    response = _return_get_with_top_up(app, params={"order_id": _ORDER_UUID})
+    assert response.status_code == 302
+    assert response.headers["location"] == f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}"
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_get_return_sends_a_top_up_without_a_stored_iccid_to_the_esim_list():
+    app, m, _ = _notify_app_with(_notify_config())
+    _as_top_up(m, iccid=None)
+    response = _return_get_with_top_up(app, params={"order_id": _ORDER_UUID})
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://esim-shop.invalid/esim"
+
+
+def test_get_return_top_up_page_after_settling_the_order():
+    """The inquiry still runs first; the top-up page is chosen afterwards."""
+    app, m, _ = _notify_app_with(_notify_config())
+    _as_top_up(m)
+    inquiry = AsyncMock(return_value=_return_status())
+    with patch.object(m["link_aja"], "get_payment_status", inquiry):
+        response = _return_get_with_top_up(app, params={"order_id": _ORDER_UUID}, enabled=True)
+    inquiry.assert_awaited_once()
+    assert len(m["executor"].tasks) == 1
+    assert response.headers["location"] == f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}"
+
+
+def test_get_return_keeps_the_plans_page_for_a_bundle_purchase():
+    app, _, _ = _notify_app_with(_notify_config())
+    response = _return_get_with_top_up(app, params={"order_id": _ORDER_UUID})
+    assert response.headers["location"] == f"https://esim-shop.invalid/plans?order_id={_ORDER_UUID}"
+
+
+def test_get_return_without_the_top_up_setting_is_unchanged_for_top_ups():
+    app, m, get_service = _notify_app_with(_notify_config())
+    _as_top_up(m)
+    response = _return_get_with_top_up(app, params={"order_id": _ORDER_UUID}, top_up_env=None)
+    assert response.headers["location"] == f"https://esim-shop.invalid/plans?order_id={_ORDER_UUID}"
+    get_service.assert_not_called()
+    m["order_repo"].get_by_id.assert_not_called()
+
+
+def test_get_return_ignores_top_ups_paid_with_another_provider():
+    app, m, _ = _notify_app_with(_notify_config())
+    _as_top_up(m)
+    m["order"].payment_type = PaymentTypeEnum.CARD
+    response = _return_get_with_top_up(app, params={"order_id": _ORDER_UUID})
+    assert response.headers["location"] == f"https://esim-shop.invalid/plans?order_id={_ORDER_UUID}"
+
+
+@pytest.mark.parametrize("params", [None, {"order_id": "order-1"}])
+def test_get_return_without_a_valid_order_id_never_looks_for_a_top_up(params):
+    app, m, get_service = _notify_app_with(_notify_config())
+    response = _return_get_with_top_up(app, params=params)
+    assert response.headers["location"] == "https://esim-shop.invalid/plans"
+    get_service.assert_not_called()
+    m["order_repo"].get_by_id.assert_not_called()
+
+
+def test_get_return_unknown_order_goes_to_the_default_page():
+    app, m, _ = _notify_app_with(_notify_config())
+    m["order_repo"].get_by_id.return_value = None
+    response = _return_get_with_top_up(app, params={"order_id": _ORDER_UUID})
+    assert response.headers["location"] == f"https://esim-shop.invalid/plans?order_id={_ORDER_UUID}"
+
+
+@pytest.mark.parametrize("where", ["service", "repo"])
+def test_get_return_falls_back_when_the_order_cannot_be_read(where):
+    app, m, get_service = _notify_app_with(_notify_config())
+    _as_top_up(m)
+    if where == "service":
+        get_service.side_effect = RuntimeError("no db")
+    else:
+        m["order_repo"].get_by_id.side_effect = RuntimeError("db down")
+    response = _return_get_with_top_up(app, params={"order_id": _ORDER_UUID})
+    assert response.status_code == 302
+    assert response.headers["location"] == f"https://esim-shop.invalid/plans?order_id={_ORDER_UUID}"
+
+
+def test_get_return_with_an_invalid_top_up_setting_falls_back_to_the_default_page():
+    app, m, _ = _notify_app_with(_notify_config())
+    _as_top_up(m)
+    response = _return_get_with_top_up(app, params={"order_id": _ORDER_UUID}, top_up_env="/esim/{iccid}")
+    assert response.headers["location"] == f"https://esim-shop.invalid/plans?order_id={_ORDER_UUID}"
+
+
+@pytest.mark.asyncio
+async def test_link_aja_payment_url_expires_in_comes_from_the_setting(service_and_mocks):
+    service, _ = service_and_mocks
+    create_payment = AsyncMock(return_value=LinkAjaPaymentResult(
+        provider_reference="LA-TXN-9", payment_url="https://linkaja.invalid/pay/9",
+        status=LinkAjaPaymentStatus.PENDING))
+    _install_link_aja(service, _full_config(payment_url_ttl_seconds=90), create_payment=create_payment)
+    response = await _assign(service)
+    assert response.data.payment_url_expires_in == 90
+    assert response.data.model_dump(mode="json")["payment_url_expires_in"] == 90
+
+
+def test_payment_url_expires_in_is_omitted_when_not_set():
+    """Card / Wallet / DCB responses gain no new key."""
+    for response in (PaymentIntentResponse(order_id="o1"),
+                     PaymentIntentResponse(order_id="o1", otp_expiration=300)):
+        assert "payment_url_expires_in" not in response.model_dump()
+        assert "payment_url_expires_in" not in response.model_dump(mode="json")
+    link_aja = PaymentIntentResponse(order_id="o2", payment_url="https://linkaja.invalid/pay",
+                                     payment_url_expires_in=300)
+    assert link_aja.model_dump()["payment_url_expires_in"] == 300

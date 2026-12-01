@@ -45,7 +45,8 @@ from .order_data import (
     read_top_up_iccid,
     with_approval_code,
 )
-from .return_url import frontend_return_url, notify_url_for_order, valid_order_id
+from .return_url import (frontend_return_url, frontend_top_up_return_url, notify_url_for_order, valid_iccid,
+                         valid_order_id)
 from .service import NOTIFY_SUCCESS_CODE, NOTIFY_SUCCESS_MESSAGE, LinkAjaService
 from .token_cache import TokenCache, reset_token_caches
 
@@ -78,8 +79,10 @@ __all__ = [
     "read_top_up_iccid",
     "read_order_data",
     "with_approval_code",
-    "frontend_return_url",
+   "frontend_return_url",
+    "frontend_top_up_return_url",
     "notify_url_for_order",
+    "valid_iccid",
     "valid_order_id",
     "map_provider_status",
     "is_provisioning_status",

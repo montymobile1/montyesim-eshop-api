@@ -8,12 +8,17 @@ LINKAJA_FRONTEND_RETURN_URL. The notify itself never trusts the query string:
 the order comes from the signed body.
 """
 
+import re
 import uuid
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ORDER_ID_PARAM = "order_id"
 ORDER_ID_PLACEHOLDER = "{order_id}"
+ICCID_PLACEHOLDER = "{iccid}"
+# ICCIDs are 19-20 digits; some carry a trailing hex filler. Anything else is
+# treated as "no iccid" so nothing unexpected is put into the redirect.
+_ICCID_PATTERN = re.compile(r"^[0-9A-Fa-f]{10,32}$")
 
 
 def notify_url_for_order(notify_url: str, order_id: str) -> str:
@@ -63,3 +68,37 @@ def frontend_return_url(template: str, order_id: Optional[str]) -> Optional[str]
              if ORDER_ID_PLACEHOLDER not in v]
     return urlunsplit(parts._replace(path=parts.path.replace(ORDER_ID_PLACEHOLDER, ""),
                                      query=urlencode(query)))
+
+
+def valid_iccid(raw: Optional[str]) -> Optional[str]:
+    """`raw` stripped if it looks like an ICCID, otherwise None."""
+    if not raw or not isinstance(raw, str):
+        return None
+    iccid = raw.strip()
+    return iccid if _ICCID_PATTERN.match(iccid) else None
+
+
+def frontend_top_up_return_url(template: str, iccid: Optional[str]) -> Optional[str]:
+    """Where the GET return sends the customer of a top-up order, or None if no
+    usable page is configured.
+
+    `template` is LINKAJA_FRONTEND_TOPUP_RETURN_URL, e.g.
+    "https://<frontend>/esim/{iccid}". With a valid iccid the placeholder is
+    replaced (the eSIM detail page). Without one the "/{iccid}" path segment is
+    removed and every query parameter holding the placeholder dropped, so the
+    customer lands on the eSIM list ("/esim"). The iccid always comes from the
+    stored order, never from the request; only http(s) URLs are accepted.
+    """
+    template = (template or "").strip()
+    parts = urlsplit(template)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+
+    iccid = valid_iccid(iccid)
+    if iccid:
+        return template.replace(ICCID_PLACEHOLDER, iccid)
+
+    path = parts.path.replace("/" + ICCID_PLACEHOLDER, "").replace(ICCID_PLACEHOLDER, "")
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+             if ICCID_PLACEHOLDER not in v]
+    return urlunsplit(parts._replace(path=path or "/", query=urlencode(query)))

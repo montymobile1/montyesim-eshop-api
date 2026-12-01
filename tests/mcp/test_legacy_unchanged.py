@@ -64,7 +64,7 @@ ADMIN_PATH_PREFIX = "/api/v1/admin/"
 #: Optional properties LinkAja added to existing schemas. Card / Wallet / DCB
 #: responses never serialize them (see PaymentIntentResponse's serializer).
 LINKAJA_SCHEMA_PROPERTIES = {
-    "PaymentIntentResponse": {"payment_url"},
+    "PaymentIntentResponse": {"payment_url", "payment_url_expires_in"},
 }
 #: Enum values LinkAja appended to existing schemas. Existing values keep their order.
 LINKAJA_ENUM_VALUES = {
