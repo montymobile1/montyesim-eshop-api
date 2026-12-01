@@ -8,12 +8,17 @@ LINKAJA_FRONTEND_RETURN_URL. The notify itself never trusts the query string:
 the order comes from the signed body.
 """
 
+import re
 import uuid
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ORDER_ID_PARAM = "order_id"
 ORDER_ID_PLACEHOLDER = "{order_id}"
+ICCID_PLACEHOLDER = "{iccid}"
+# ICCIDs are 19-20 digits; some carry a trailing hex filler. Anything else is
+# treated as "no iccid" so nothing unexpected is put into the redirect.
+_ICCID_PATTERN = re.compile(r"^[0-9A-Fa-f]{10,32}$")
 
 
 def notify_url_for_order(notify_url: str, order_id: str) -> str:
@@ -63,3 +68,64 @@ def frontend_return_url(template: str, order_id: Optional[str]) -> Optional[str]
              if ORDER_ID_PLACEHOLDER not in v]
     return urlunsplit(parts._replace(path=parts.path.replace(ORDER_ID_PLACEHOLDER, ""),
                                      query=urlencode(query)))
+
+
+def valid_iccid(raw: Optional[str]) -> Optional[str]:
+    """`raw` stripped if it looks like an ICCID, otherwise None."""
+    if not raw or not isinstance(raw, str):
+        return None
+    iccid = raw.strip()
+    return iccid if _ICCID_PATTERN.match(iccid) else None
+
+
+def frontend_top_up_return_url(template: str, iccid: Optional[str],
+                               order_id: Optional[str] = None) -> Optional[str]:
+    """Where the GET return sends the customer of a top-up order, or None if no
+    usable page is configured.
+
+    `template` is LINKAJA_FRONTEND_TOPUP_RETURN_URL, e.g.
+    "https://<frontend>/esim/{iccid}?order_id={order_id}".
+
+    - `{iccid}`: with a valid iccid it is replaced (the eSIM detail page).
+      Without one the "/{iccid}" path segment is removed, so the customer lands
+      on the eSIM list ("/esim").
+    - `{order_id}` (optional): replaced with the order id when it is a valid
+      UUID, so the frontend knows the customer just paid for this top-up.
+
+    A query parameter whose placeholder has no valid value is dropped. Both
+    values come from the stored order / validated id, never from free text in
+    the request; only http(s) URLs are accepted.
+    """
+    template = (template or "").strip()
+    parts = urlsplit(template)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+
+    values = {ICCID_PLACEHOLDER: valid_iccid(iccid), ORDER_ID_PLACEHOLDER: valid_order_id(order_id)}
+    path = _fill_path(parts.path, values)
+    query = _fill_query(parts.query, values)
+    return urlunsplit(parts._replace(path=path or "/", query=urlencode(query)))
+
+
+def _fill_path(path: str, values: dict) -> str:
+    """Replace each placeholder in `path`; drop it (and its "/") when it has no value."""
+    for placeholder, value in values.items():
+        if value:
+            path = path.replace(placeholder, value)
+        else:
+            path = path.replace("/" + placeholder, "").replace(placeholder, "")
+    return path
+
+
+def _fill_query(query_string: str, values: dict) -> list:
+    """Query pairs with placeholders replaced; a pair whose placeholder has no value is dropped."""
+    filled = [v for v in values.items() if v[1]]
+    missing = [p for p, v in values.items() if not v]
+    query = []
+    for key, raw in parse_qsl(query_string, keep_blank_values=True):
+        if any(placeholder in raw for placeholder in missing):
+            continue
+        for placeholder, value in filled:
+            raw = raw.replace(placeholder, value)
+        query.append((key, raw))
+    return query

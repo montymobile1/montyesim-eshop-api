@@ -76,11 +76,14 @@ class PaymentIntentResponse(BaseModel):
     # Provider-neutral redirect target for payment types that complete off-app
     # (LinkAja and any future redirect/deep-link provider).
     payment_url: Optional[str] = None
+    # Seconds the payment_url can still be used, counted from this response.
+    # Set only together with payment_url.
+    payment_url_expires_in: Optional[int] = None
     model_config = ConfigDict(from_attributes=True, extra="forbid")
 
     @model_serializer(mode="wrap")
     def __serialize_without_unset_provider_fields(self, handler):
-        """Omit `payment_url` entirely when it is not set.
+        """Omit `payment_url` and `payment_url_expires_in` entirely when not set.
 
         Card / Wallet / DCB never populate it, so their serialized JSON stays
         byte-identical to what it was before LinkAja existed - no new
@@ -93,8 +96,9 @@ class PaymentIntentResponse(BaseModel):
         (`otp_expiration`, `publishable_key`, ...) that current clients expect.
         """
         data = handler(self)
-        if data.get("payment_url") is None:
-            data.pop("payment_url", None)
+        for key in ("payment_url", "payment_url_expires_in"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
 

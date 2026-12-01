@@ -875,7 +875,9 @@ class UserBundleService:
 
         response = PaymentIntentResponse(order_id=order.id,
                                          payment_status=PaymentStatusEnum.PENDING,
-                                         payment_url=payment.payment_url)
+                                         payment_url=payment.payment_url,
+                                         payment_url_expires_in=(config.payment_url_ttl_seconds
+                                                                 if payment.payment_url else None))
         return ResponseHelper.success_data_response(response, 0)
 
     async def __handle_card_payment(self, user: UserModel, order: UserOrderModel, device_id: str,

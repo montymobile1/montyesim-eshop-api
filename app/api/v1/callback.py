@@ -7,8 +7,8 @@ from starlette.responses import JSONResponse, RedirectResponse
 
 from app.schemas.response import ResponseHelper
 from app.services.callback_service import CallbackService
-from app.services.integration.link_aja import (LinkAjaConfig, frontend_return_url, is_link_aja_enabled,
-                                               valid_order_id)
+from app.services.integration.link_aja import (LinkAjaConfig, frontend_return_url, frontend_top_up_return_url,
+                                               is_link_aja_enabled, valid_order_id)
 from app.services.link_aja_callback_service import LinkAjaCallbackService
 
 router = APIRouter()
@@ -50,7 +50,8 @@ async def link_aja_callback(request: Request):
 async def link_aja_return(order_id: Optional[str] = Query(default=None)):
     """LinkAja sends the customer back to the urlParams URL (the same URL as
     the notify, opened as a GET), then this redirects to
-    LINKAJA_FRONTEND_RETURN_URL.
+    LINKAJA_FRONTEND_RETURN_URL, or for a LinkAja top-up to
+    LINKAJA_FRONTEND_TOPUP_RETURN_URL (the eSIM page) when that is set.
 
     The customer usually arrives before the reconciliation job has run, so for
     a pending LinkAja order this first asks LinkAja for the status once (short
@@ -64,13 +65,37 @@ async def link_aja_return(order_id: Optional[str] = Query(default=None)):
             await get_link_aja_callback_service().settle_on_return(order_id)
         except Exception as exc:  # the redirect must never depend on the inquiry
             logger.error(f"[LinkAja] return inquiry for order {order_id} could not run: {type(exc).__name__}")
-    target = frontend_return_url(LinkAjaConfig.from_env().frontend_return_url, order_id)
+    config = LinkAjaConfig.from_env()
+    target = _top_up_return_target(config, order_id) or frontend_return_url(config.frontend_return_url, order_id)
     if not target:
         logger.warning("[LinkAja] return redirect not possible: LINKAJA_FRONTEND_RETURN_URL is not set "
                        "or is not an http(s) URL")
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     logger.info(f"[LinkAja] customer returned (order_id={order_id or 'missing or invalid'})")
     return RedirectResponse(url=target, status_code=302, headers={"Cache-Control": "no-store"})
+
+
+def _top_up_return_target(config: LinkAjaConfig, order_id: Optional[str]) -> Optional[str]:
+    """The eSIM page for a LinkAja top-up ("/esim/{iccid}", or "/esim" without a
+    stored iccid), or None to use the default return page.
+
+    Nothing is read unless LINKAJA_FRONTEND_TOPUP_RETURN_URL is set and the
+    order id is valid, so deployments without it behave exactly as before. Any
+    failure reading the order falls back to the default page.
+    """
+    if not order_id or not config.frontend_top_up_return_url:
+        return None
+    try:
+        is_top_up, iccid = get_link_aja_callback_service().top_up_return(order_id)
+    except Exception as exc:  # the redirect must never depend on this lookup
+        logger.error(f"[LinkAja] return: order {order_id} could not be read for the top-up page: "
+                     f"{type(exc).__name__}")
+        return None
+    if not is_top_up:
+        return None
+    if not iccid:
+        logger.warning(f"[LinkAja] return: top-up order {order_id} has no stored iccid, sending to the eSIM list")
+    return frontend_top_up_return_url(config.frontend_top_up_return_url, iccid, order_id)
 
 
 # LinkAja's spec names the notify URI "…/bi/applink/v1.0/debit/notify" (v1.1
