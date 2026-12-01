@@ -102,21 +102,30 @@ def frontend_top_up_return_url(template: str, iccid: Optional[str],
         return None
 
     values = {ICCID_PLACEHOLDER: valid_iccid(iccid), ORDER_ID_PLACEHOLDER: valid_order_id(order_id)}
+    path = _fill_path(parts.path, values)
+    query = _fill_query(parts.query, values)
+    return urlunsplit(parts._replace(path=path or "/", query=urlencode(query)))
 
-    path = parts.path
+
+def _fill_path(path: str, values: dict) -> str:
+    """Replace each placeholder in `path`; drop it (and its "/") when it has no value."""
     for placeholder, value in values.items():
         if value:
             path = path.replace(placeholder, value)
         else:
             path = path.replace("/" + placeholder, "").replace(placeholder, "")
+    return path
 
+
+def _fill_query(query_string: str, values: dict) -> list:
+    """Query pairs with placeholders replaced; a pair whose placeholder has no value is dropped."""
+    filled = [v for v in values.items() if v[1]]
+    missing = [p for p, v in values.items() if not v]
     query = []
-    for key, raw in parse_qsl(parts.query, keep_blank_values=True):
-        if any(placeholder in raw and not value for placeholder, value in values.items()):
+    for key, raw in parse_qsl(query_string, keep_blank_values=True):
+        if any(placeholder in raw for placeholder in missing):
             continue
-        for placeholder, value in values.items():
-            if value:
-                raw = raw.replace(placeholder, value)
+        for placeholder, value in filled:
+            raw = raw.replace(placeholder, value)
         query.append((key, raw))
-
-    return urlunsplit(parts._replace(path=path or "/", query=urlencode(query)))
+    return query
