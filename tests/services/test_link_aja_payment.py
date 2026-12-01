@@ -3993,6 +3993,26 @@ def test_frontend_top_up_return_url_building(template, iccid, expected):
     assert frontend_top_up_return_url(template, iccid) == expected
 
 
+_TOP_UP_TEMPLATE_WITH_ORDER = "https://esim-shop.invalid/esim/{iccid}?order_id={order_id}"
+
+
+@pytest.mark.parametrize("template, iccid, order_id, expected", [
+    (_TOP_UP_TEMPLATE_WITH_ORDER, _TOP_UP_ICCID, _ORDER_UUID,
+     f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}?order_id={_ORDER_UUID}"),
+    (_TOP_UP_TEMPLATE_WITH_ORDER, _TOP_UP_ICCID, _ORDER_UUID.upper(),
+     f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}?order_id={_ORDER_UUID}"),
+    (_TOP_UP_TEMPLATE_WITH_ORDER, None, _ORDER_UUID, f"https://esim-shop.invalid/esim?order_id={_ORDER_UUID}"),
+    (_TOP_UP_TEMPLATE_WITH_ORDER, _TOP_UP_ICCID, None, f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}"),
+    (_TOP_UP_TEMPLATE_WITH_ORDER, _TOP_UP_ICCID, "order-1", f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}"),
+    (_TOP_UP_TEMPLATE_WITH_ORDER, None, None, "https://esim-shop.invalid/esim"),
+    ("https://esim-shop.invalid/esim/{iccid}?lang=id&order_id={order_id}", _TOP_UP_ICCID, "bad",
+     f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}?lang=id"),
+    (_TOP_UP_TEMPLATE, _TOP_UP_ICCID, _ORDER_UUID, f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}"),
+])
+def test_frontend_top_up_return_url_with_the_order_id(template, iccid, order_id, expected):
+    assert frontend_top_up_return_url(template, iccid, order_id) == expected
+
+
 @pytest.mark.parametrize("raw, expected", [
     (_TOP_UP_ICCID, _TOP_UP_ICCID), (None, None), ("", None), ("123", None),
     ("8900000000000000001/../x", None), ("8900 0000 0000 0000 001", None),
@@ -4028,6 +4048,16 @@ def test_get_return_sends_a_top_up_to_its_esim_page():
     assert response.status_code == 302
     assert response.headers["location"] == f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}"
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_get_return_passes_the_order_id_to_the_esim_page_when_the_template_asks_for_it():
+    app, m, _ = _notify_app_with(_notify_config())
+    _as_top_up(m)
+    response = _return_get_with_top_up(app, params={"order_id": _ORDER_UUID},
+                                       top_up_env=_TOP_UP_TEMPLATE_WITH_ORDER)
+    assert response.status_code == 302
+    assert response.headers["location"] == \
+        f"https://esim-shop.invalid/esim/{_TOP_UP_ICCID}?order_id={_ORDER_UUID}"
 
 
 def test_get_return_sends_a_top_up_without_a_stored_iccid_to_the_esim_list():

@@ -78,27 +78,45 @@ def valid_iccid(raw: Optional[str]) -> Optional[str]:
     return iccid if _ICCID_PATTERN.match(iccid) else None
 
 
-def frontend_top_up_return_url(template: str, iccid: Optional[str]) -> Optional[str]:
+def frontend_top_up_return_url(template: str, iccid: Optional[str],
+                               order_id: Optional[str] = None) -> Optional[str]:
     """Where the GET return sends the customer of a top-up order, or None if no
     usable page is configured.
 
     `template` is LINKAJA_FRONTEND_TOPUP_RETURN_URL, e.g.
-    "https://<frontend>/esim/{iccid}". With a valid iccid the placeholder is
-    replaced (the eSIM detail page). Without one the "/{iccid}" path segment is
-    removed and every query parameter holding the placeholder dropped, so the
-    customer lands on the eSIM list ("/esim"). The iccid always comes from the
-    stored order, never from the request; only http(s) URLs are accepted.
+    "https://<frontend>/esim/{iccid}?order_id={order_id}".
+
+    - `{iccid}`: with a valid iccid it is replaced (the eSIM detail page).
+      Without one the "/{iccid}" path segment is removed, so the customer lands
+      on the eSIM list ("/esim").
+    - `{order_id}` (optional): replaced with the order id when it is a valid
+      UUID, so the frontend knows the customer just paid for this top-up.
+
+    A query parameter whose placeholder has no valid value is dropped. Both
+    values come from the stored order / validated id, never from free text in
+    the request; only http(s) URLs are accepted.
     """
     template = (template or "").strip()
     parts = urlsplit(template)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         return None
 
-    iccid = valid_iccid(iccid)
-    if iccid:
-        return template.replace(ICCID_PLACEHOLDER, iccid)
+    values = {ICCID_PLACEHOLDER: valid_iccid(iccid), ORDER_ID_PLACEHOLDER: valid_order_id(order_id)}
 
-    path = parts.path.replace("/" + ICCID_PLACEHOLDER, "").replace(ICCID_PLACEHOLDER, "")
-    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-             if ICCID_PLACEHOLDER not in v]
+    path = parts.path
+    for placeholder, value in values.items():
+        if value:
+            path = path.replace(placeholder, value)
+        else:
+            path = path.replace("/" + placeholder, "").replace(placeholder, "")
+
+    query = []
+    for key, raw in parse_qsl(parts.query, keep_blank_values=True):
+        if any(placeholder in raw and not value for placeholder, value in values.items()):
+            continue
+        for placeholder, value in values.items():
+            if value:
+                raw = raw.replace(placeholder, value)
+        query.append((key, raw))
+
     return urlunsplit(parts._replace(path=path or "/", query=urlencode(query)))

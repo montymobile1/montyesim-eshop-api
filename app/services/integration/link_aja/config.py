@@ -143,8 +143,9 @@ class LinkAjaConfig:
     # with the order id (or removed when the GET has no valid one).
     frontend_return_url: str = ""
     # Frontend page the customer of a LinkAja TOP-UP lands on, e.g.
-    # "https://<frontend>/esim/{iccid}". `{iccid}` is replaced with the stored
-    # top-up iccid; without one the customer goes to "/esim". Empty = top-ups
+    # "https://<frontend>/esim/{iccid}?order_id={order_id}". `{iccid}` is replaced
+    # with the stored top-up iccid; without one the customer goes to "/esim".
+    # `{order_id}` (optional) carries the order to the frontend. Empty = top-ups
     # use frontend_return_url like every other order (the behaviour before).
     frontend_top_up_return_url: str = ""
     # Seconds the payment_url can be used, returned as payment_url_expires_in.

@@ -95,7 +95,7 @@ def _top_up_return_target(config: LinkAjaConfig, order_id: Optional[str]) -> Opt
         return None
     if not iccid:
         logger.warning(f"[LinkAja] return: top-up order {order_id} has no stored iccid, sending to the eSIM list")
-    return frontend_top_up_return_url(config.frontend_top_up_return_url, iccid)
+    return frontend_top_up_return_url(config.frontend_top_up_return_url, iccid, order_id)
 
 
 # LinkAja's spec names the notify URI "…/bi/applink/v1.0/debit/notify" (v1.1
