@@ -11,6 +11,7 @@ from loguru import logger
 from pydantic import ValidationError
 from starlette.responses import JSONResponse
 
+from app.api.captcha_page import router as captcha_page_router
 from app.api.v1 import router
 from app.api.v1.callback import link_aja_notify_router
 from app.exceptions import CustomException
@@ -165,3 +166,5 @@ esim_app.include_router(prefix=api_version, router=router)
 # LinkAja notify at the spec's root-level path (no API version prefix); same
 # handler as /api/v1/callback/linkaja. See app/api/v1/callback.py.
 esim_app.include_router(link_aja_notify_router, tags=["Callback"])
+# Public hCaptcha page for the mobile app's WebView, at the root (no API version prefix).
+esim_app.include_router(captcha_page_router)

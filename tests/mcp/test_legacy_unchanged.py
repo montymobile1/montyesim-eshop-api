@@ -26,17 +26,19 @@ UNTOUCHED_FILES = [
     "app/api/v1/user_bundle.py",
     "app/api/v1/user_wallet.py",
     "app/api/v1/callback.py",
-    "app/api/v1/authentication.py",
     "app/dependencies/security.py",
     "app/schemas/bundle.py",
-    "app/config/constants.py",
     "app/config/db.py",
     "app/models/user.py",
     "app/repo/user_order_repo.py",
     "app/repo/base_repo.py",
-    "app/main.py",
     "supabase_ddl.sql",
 ]
+
+#: The hCaptcha feature (TEOS hCaptcha) changes three of the files listed above before it, on purpose and
+#: additively only; the tests below pin exactly what each may gain.
+CAPTCHA_ADDITIVE_FILES = ["app/main.py", "app/config/constants.py"]
+CAPTCHA_AUTH_FILE = "app/api/v1/authentication.py"
 
 #: Every MCP-only module. Nothing outside this list may mention an MCP flag.
 MCP_MODULES = {
@@ -112,6 +114,11 @@ def test_only_expected_files_were_modified():
         "locales/en.json",
         "locales/ar.json",
         ".env.example",
+        # hCaptcha: an error-name pair, a root router mount, the captcha gate on login / resend-otp.
+        *CAPTCHA_ADDITIVE_FILES,
+        CAPTCHA_AUTH_FILE,
+        # This guard, which records the hCaptcha allowances above.
+        "tests/mcp/test_legacy_unchanged.py",
     }
     assert modified <= allowed, f"unexpected modifications: {sorted(modified - allowed)}"
 
@@ -143,7 +150,29 @@ def test_locale_change_adds_keys_without_changing_any(locale_file):
         after = json.load(handle)
 
     assert all(after[key] == value for key, value in before.items())
-    assert all(key.startswith("MCP_") for key in set(after) - set(before))
+    assert all(key.startswith(("MCP_", "CAPTCHA_")) for key in set(after) - set(before))
+
+
+def _changed_lines(path):
+    diff = git_diff(path).splitlines()
+    removed = [line[1:] for line in diff if line.startswith("-") and not line.startswith("---")]
+    added = [line[1:] for line in diff if line.startswith("+") and not line.startswith("+++")]
+    return removed, added
+
+
+@pytest.mark.parametrize("relative_path", CAPTCHA_ADDITIVE_FILES)
+def test_captcha_change_is_purely_additive(relative_path):
+    removed, _ = _changed_lines(relative_path)
+    assert removed == [], removed
+
+
+def test_auth_routes_change_only_by_the_captcha_gate():
+    """authentication.py gains one import and Depends(require_captcha) on /login and /resend-otp, nothing else."""
+    removed, added = _changed_lines(CAPTCHA_AUTH_FILE)
+    assert [line.replace(", Depends(require_captcha)", "") for line in added if line.startswith("@router")] == removed
+    assert len(removed) <= 2 and all(('"/login"' in line or '"/resend-otp"' in line) for line in removed)
+    assert [line for line in added if not line.startswith("@router")] in (
+        [], ["from app.dependencies.captcha import require_captcha"])
 
 
 # --- (4) Legacy OpenAPI paths and schemas remain unchanged ---------------------------
