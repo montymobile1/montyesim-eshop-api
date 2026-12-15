@@ -7871,4 +7871,3 @@ BEGIN
 
     PERFORM pg_notify('pgrst', 'reload schema');
 END
-$teos329$;

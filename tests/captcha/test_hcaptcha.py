@@ -150,31 +150,31 @@ MOBILE_TEAM_PAGE = """<!doctype html>
 """
 
 
-def test_page_is_the_mobile_team_html_with_the_sitekey(client, config):
-    config["HCAPTCHA_SITEKEY"] = SITEKEY
+def test_page_is_the_mobile_team_html_with_the_sitekey(client, config, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_SITEKEY", SITEKEY)
     response = client.get("/captcha/hcaptcha.html")
     assert response.status_code == 200
     assert response.text == MOBILE_TEAM_PAGE.replace("YOUR_SITEKEY", SITEKEY)
 
 
-def test_page_escapes_the_sitekey(client, config):
-    config["HCAPTCHA_SITEKEY"] = 'x"><script>alert(1)</script>&'
+def test_page_escapes_the_sitekey(client, config, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_SITEKEY", 'x"><script>alert(1)</script>&')
     page = client.get("/captcha/hcaptcha.html").text
     assert 'data-sitekey="x&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&amp;"' in page
     assert "<script>alert(1)" not in page
 
 
 @pytest.mark.parametrize("stored", [None, "", "   "])
-def test_page_is_404_when_the_client_has_no_sitekey(client, config, stored):
+def test_page_is_404_when_the_client_has_no_sitekey(client, config, monkeypatch, stored):
     if stored is not None:
-        config["HCAPTCHA_SITEKEY"] = stored
+        monkeypatch.setenv("HCAPTCHA_SITEKEY", stored)
     response = client.get("/captcha/hcaptcha.html")
     assert response.status_code == 404
     assert "h-captcha" not in response.text
 
 
-def test_page_headers(client, config):
-    config["HCAPTCHA_SITEKEY"] = SITEKEY
+def test_page_headers(client, config, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_SITEKEY", SITEKEY)
     response = client.get("/captcha/hcaptcha.html")
     assert response.headers["content-type"].startswith("text/html")
     assert response.headers["cache-control"] == "no-store"
@@ -187,9 +187,9 @@ def test_page_headers(client, config):
     assert csp["default-src"] == "'self'"
 
 
-def test_csp_allows_exactly_the_served_inline_script(client, config):
+def test_csp_allows_exactly_the_served_inline_script(client, config, monkeypatch):
     """The CSP hash is the sha256 of the inline script as served, so the callbacks run and nothing else inline."""
-    config["HCAPTCHA_SITEKEY"] = SITEKEY
+    monkeypatch.setenv("HCAPTCHA_SITEKEY", SITEKEY)
     response = client.get("/captcha/hcaptcha.html")
     inline = re.findall(r"<script>(.*?)</script>", response.text, re.DOTALL)
     assert len(inline) == 1
@@ -199,32 +199,52 @@ def test_csp_allows_exactly_the_served_inline_script(client, config):
 
 
 @pytest.mark.parametrize("hl", ["en", "ar", "pt-BR", "zh-CN", "fr"])
-def test_page_passes_a_valid_language_to_api_js(client, config, hl):
-    config["HCAPTCHA_SITEKEY"] = SITEKEY
+def test_page_passes_a_valid_language_to_api_js(client, config, monkeypatch, hl):
+    monkeypatch.setenv("HCAPTCHA_SITEKEY", SITEKEY)
     page = client.get("/captcha/hcaptcha.html", params={"hl": hl}).text
     assert f'<script src="https://js.hcaptcha.com/1/api.js?hl={hl}" async defer></script>' in page
 
 
 @pytest.mark.parametrize("hl", ["e", "abcdef", 'en"><x', "en&x=1", "e n", "en\n", "12", "en_US", ""])
-def test_page_ignores_an_invalid_language(client, config, hl):
-    config["HCAPTCHA_SITEKEY"] = SITEKEY
+def test_page_ignores_an_invalid_language(client, config, monkeypatch, hl):
+    monkeypatch.setenv("HCAPTCHA_SITEKEY", SITEKEY)
     response = client.get("/captcha/hcaptcha.html", params={"hl": hl})
     assert response.status_code == 200
     assert '<script src="https://js.hcaptcha.com/1/api.js" async defer></script>' in response.text
     assert "?hl=" not in response.text
 
 
-def test_page_needs_no_auth_and_is_not_in_openapi(client, config):
-    config["HCAPTCHA_SITEKEY"] = SITEKEY
+def test_page_needs_no_auth_and_is_not_in_openapi(client, config, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_SITEKEY", SITEKEY)
     assert client.get("/captcha/hcaptcha.html").status_code == 200  # no X-Device-ID, no bearer
     assert "/captcha/hcaptcha.html" not in client.get("/openapi.json").json()["paths"]
+
+
+def test_sitekey_is_read_from_the_environment_only(client, config):
+    """An app_config row is ignored: without the env var the page stays 404."""
+    config["HCAPTCHA_SITEKEY"] = SITEKEY
+    assert client.get("/captcha/hcaptcha.html").status_code == 404
+    assert captcha_service.hcaptcha_sitekey() == ""
+
+
+def test_sitekey_is_never_seeded_into_app_config(client, monkeypatch):
+    """Reading the env value never writes an app_config row (get_config would)."""
+    from app.repo.config_repo import ConfigRepo
+    reads, writes = [], []
+    monkeypatch.setattr(ConfigRepo, "get_first_by", lambda self, where=None, *a, **k: reads.append(where) or None)
+    monkeypatch.setattr(ConfigRepo, "insert_if_absent", lambda self, *a, **k: writes.append((a, k)), raising=False)
+    monkeypatch.setenv("HCAPTCHA_SITEKEY", SITEKEY)
+    assert client.get("/captcha/hcaptcha.html").status_code == 200
+    assert captcha_service.hcaptcha_sitekey() == SITEKEY
+    assert not any((where or {}).get("key") == "HCAPTCHA_SITEKEY" for where in reads)
+    assert writes == []
 
 
 # --- verify_hcaptcha ------------------------------------------------------------------------------------------
 
 
-def test_verify_success_posts_the_expected_form(siteverify, config):
-    config["HCAPTCHA_SITEKEY"] = SITEKEY
+def test_verify_success_posts_the_expected_form(siteverify, config, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_SITEKEY", SITEKEY)
     assert run(captcha_service.verify_hcaptcha(TOKEN, "203.0.113.7")) is True
     request = siteverify.calls[0]
     assert str(request.url) == "https://api.hcaptcha.com/siteverify"

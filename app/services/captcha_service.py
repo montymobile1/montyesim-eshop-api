@@ -4,7 +4,8 @@ Per-client configuration, nothing is client-specific in code:
 
 * ``HCAPTCHA_ENABLED`` (app_config, default off): when on, POST /auth/login and POST /auth/resend-otp
   require an ``X-Captcha-Token`` header. Off, those endpoints behave exactly as before.
-* ``HCAPTCHA_SITEKEY`` (app_config, public): served in /captcha/hcaptcha.html and sent to siteverify.
+* ``HCAPTCHA_SITEKEY`` (env only, via get_secret): public, but deployment-bound like the secret it pairs with, so
+  it is never read from or seeded into app_config. Served in /captcha/hcaptcha.html and sent to siteverify.
 * ``HCAPTCHA_SECRET`` (env only, via get_secret): never stored in app_config, never logged.
 * ``CAPTCHA_BYPASS_SERVICE_KEY`` (env only): trusted server-to-server callers (the MCP service, SDK
   backends) skip the captcha by sending it in ``X-Service-Key``. Unset: nobody is exempt.
@@ -40,8 +41,13 @@ def hcaptcha_enabled() -> bool:
 
 
 def hcaptcha_sitekey() -> str:
-    """The public site key, or "" when this client has not configured hCaptcha."""
-    return str(get_config("HCAPTCHA_SITEKEY") or "").strip()
+    """The public site key from the environment, or "" when this client has not configured hCaptcha.
+
+    Env only (get_secret: no app_config read, no seeding into app_config), like HCAPTCHA_SECRET."""
+    try:
+        return get_secret("HCAPTCHA_SITEKEY").strip()
+    except MissingSecretError:
+        return ""
 
 
 def has_valid_service_key(provided: str | None) -> bool:
