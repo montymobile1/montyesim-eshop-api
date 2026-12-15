@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from app.api.captcha_page import router as captcha_page_router
 from app.api.v1.admin import router as admin_routes
 from app.api.v1.application import router as app_routes
 from app.api.v1.authentication import router as auth_routes
@@ -12,12 +13,16 @@ from app.api.v1.promotion import router as promotion_router
 from app.api.v1.user_bundle import router as user_bundle_routes
 from app.api.v1.user_wallet import router as user_wallet_router
 from app.api.v1.voucher import router as voucher_router
+from app.dependencies.captcha import gate_anonymous_login
 
 router = APIRouter()
 
 router.include_router(health_check_router, tags=["healthcheck"])
 router.include_router(home_routes, prefix="/home", tags=["Home"])
 router.include_router(app_routes, prefix="/app", tags=["App"])
+# hCaptcha on the anonymous login only (POST /auth/tmp-login), off unless HCAPTCHA_ENABLED; must run before the
+# include below. See app/dependencies/captcha.py and docs/hcaptcha.md.
+gate_anonymous_login(auth_routes)
 router.include_router(auth_routes, prefix="/auth", tags=["Auth"])
 router.include_router(bundle_routes, prefix="/bundles", tags=["Bundles"])
 router.include_router(notification_routes, prefix="/callback", tags=["Callback"])
@@ -31,3 +36,5 @@ router.include_router(mcp_user_bundle_routes, prefix="/mcp/user", tags=["MCP"])
 # Additive namespace for the admin portal. Its routes use their own route class (admin/_route.py)
 # and their own auth (admin_security.py); no route above is affected.
 router.include_router(admin_routes, prefix="/admin", tags=["Admin"])
+# Public hCaptcha page for the mobile app's WebView: /api/v1/captcha/hcaptcha.html (not in the OpenAPI schema).
+router.include_router(captcha_page_router)
