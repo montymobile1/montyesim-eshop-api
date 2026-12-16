@@ -1,12 +1,13 @@
 # hCaptcha on the anonymous login
 
-hCaptcha can protect **`POST /api/v1/auth/tmp-login`** (anonymous login) and nothing else. It is configured per
-deployment and off by default: a deployment that sets nothing sees no change. `/auth/login`, `/auth/resend-otp`,
-`/auth/verify_otp` and every other endpoint never require a captcha.
+The API offers an anonymous login protected by hCaptcha, **`POST /api/v1/auth/tmp-login-captcha`**, next to the
+existing **`POST /api/v1/auth/tmp-login`**, which is unchanged and never asks for a captcha. It is configured per
+deployment through environment variables and off by default: a deployment that sets nothing sees no change.
+`/auth/login`, `/auth/resend-otp`, `/auth/verify_otp` and every other endpoint are untouched.
 
 ## For the mobile team
 
-**Page URL** (open it top-level in the WebView, no auth, no headers needed):
+**1. Show the captcha.** Open this page top-level in the WebView (no auth, no headers needed):
 
 ```
 https://<api-host>/api/v1/captcha/hcaptcha.html
@@ -16,54 +17,56 @@ https://<api-host>/api/v1/captcha/hcaptcha.html?hl=ar      # optional language: 
 - The page is your HTML unchanged, with the deployment's site key in `data-sitekey`. It calls the `Captcha`
   JavaScript channel with `{"type":"success","token":...}`, `{"type":"expired"}` or `{"type":"error","error":...}`.
 - An invalid `hl` is ignored (hCaptcha picks the language itself); it never breaks the page.
-- **404** = hCaptcha is not configured on this deployment: skip the captcha step.
+- **404** = hCaptcha is not enabled on this deployment: skip the captcha and use `/auth/tmp-login`.
 - The page is sent with `Cache-Control: no-store` and a Content-Security-Policy that allows only this host and
   hCaptcha (`https://js.hcaptcha.com`, `https://*.hcaptcha.com`), plus the page's own inline script by hash. Don't
   inject extra inline scripts into it (e.g. with `runJavaScript`) and don't rely on `eval`: the CSP blocks both.
   JavaScript channels are fine.
 - No `X-Frame-Options`; it is meant to be loaded top-level, not framed.
 
-**Sending the token:** put it in a header on the anonymous-login request.
+**2. Log in with the token.** Same request as `/auth/tmp-login` (same body, same `X-Device-ID`), on the new path and
+with the token in a header:
 
 ```
-POST /api/v1/auth/tmp-login     X-Device-ID: <device id>     X-Captcha-Token: <token>
+POST /api/v1/auth/tmp-login-captcha     X-Device-ID: <device id>     X-Captcha-Token: <token>
+{"email": "..."}
 ```
 
-A token is single-use and expires after about 2 minutes: solve a new captcha for every anonymous login.
+On success the response is exactly the one `/auth/tmp-login` returns (the endpoint runs the `/tmp-login` code after
+the captcha). A token is single-use and expires after about 2 minutes: solve a new captcha for every login.
 
 | Response | Meaning | App should |
 |---|---|---|
+| 404 | hCaptcha not enabled on this deployment | Use `/auth/tmp-login` |
 | 400, `developerMessage: "captcha_required"` | No token sent | Show the captcha |
 | 403, `developerMessage: "captcha_failed"` | Token rejected, expired, reused, or hCaptcha unreachable | Reset the widget, ask to solve again |
+| Anything else | Exactly what `/auth/tmp-login` would answer | Same handling as `/auth/tmp-login` |
 
-`title` carries the text in the request's language (Accept-Language `ar`, otherwise English). Match on
-`developerMessage`. With the captcha on, a request missing `X-Device-ID` also gets `captcha_required` (the captcha is
-checked before header validation is reported); sending both headers avoids that.
+`title` carries the captcha error in the request's language (Accept-Language `ar`, otherwise English). Match on
+`developerMessage`. The body and `X-Device-ID` are validated before the captcha, exactly as on `/tmp-login`, so a
+malformed request gets the usual validation error and does not spend the token.
 
 ## For the web portal
 
-If the portal calls `/auth/tmp-login`, use hCaptcha's own JS widget with the same site key and send
-`X-Captcha-Token` the same way. CORS already allows the header.
+The portal can keep calling `/auth/tmp-login`. To use the captcha instead, render hCaptcha's own JS widget with the
+same site key and call `/auth/tmp-login-captcha` with `X-Captcha-Token`. CORS already allows the header.
 
 ## For operators (per deployment)
 
-**Environment variables** (env only: never read from or written to app_config)
+All settings are **environment variables**, never read from or written to app_config:
 
 | Setting | Notes |
 |---|---|
-| `HCAPTCHA_SITEKEY` | Public site key (not a secret). Empty or unset: the page is 404. |
+| `HCAPTCHA_ENABLED` | `true` (case-insensitive) turns on the page and `/auth/tmp-login-captcha`. Anything else, or unset, = both answer 404. `/auth/tmp-login` is never affected. |
+| `HCAPTCHA_SITEKEY` | Public site key from the hCaptcha dashboard (not a secret). Unset: the page answers 404. |
 | `HCAPTCHA_SECRET` | Required when the flag is on. Never logged. |
-| `CAPTCHA_BYPASS_SERVICE_KEY` | Optional. Trusted server-to-server callers (MCP service, SDK backends) send it as `X-Service-Key` to skip the captcha. Unset: nobody is exempt. Never put it in an app or web page. |
 
-**app_config flag**
+The captcha fails closed: with the flag on, a missing `HCAPTCHA_SECRET`, a timeout (5 s) or an hCaptcha outage
+refuses the login (403) and logs a warning. Only hCaptcha's `error-codes` are logged, never the token or the secret.
+`remoteip` sent to hCaptcha is the real client IP (Cloudflare / trusted proxy hops), not a caller-supplied header.
 
-| Setting | Notes |
-|---|---|
-| `HCAPTCHA_ENABLED` | Default off (`true`/`1`/`yes`/`on` = on). Turns the captcha on for `/auth/tmp-login` on this deployment only. Turn it on only after every caller of `/auth/tmp-login` there sends a token (or the service key), or their anonymous logins start failing with 400. |
+Both new routes are left out of the OpenAPI schema; this page is their documentation.
 
-The captcha fails closed: with the flag on, a missing `HCAPTCHA_SECRET`, a timeout (5 s) or an hCaptcha outage refuses
-the anonymous login (403) and logs a warning. Only hCaptcha's `error-codes` are logged, never the token or the secret.
-
-Rollout: set `HCAPTCHA_SITEKEY` + `HCAPTCHA_SECRET` → ship app (and web) builds that send the token on `/tmp-login` →
-if a server-side caller uses `/tmp-login`, set `CAPTCHA_BYPASS_SERVICE_KEY` on both sides → set `HCAPTCHA_ENABLED=true`
-in that deployment's app_config.
+Rollout: set `HCAPTCHA_SITEKEY` + `HCAPTCHA_SECRET` + `HCAPTCHA_ENABLED=true` → ship app builds that use the page and
+`/auth/tmp-login-captcha`. Older builds keep working on `/auth/tmp-login`. Turning the flag off makes the new
+endpoint 404, so builds should fall back to `/auth/tmp-login` on a 404.

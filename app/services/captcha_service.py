@@ -1,26 +1,23 @@
-"""hCaptcha verification for the anonymous login (POST /api/v1/auth/tmp-login).
+"""hCaptcha verification for POST /api/v1/auth/tmp-login-captcha and the page at /api/v1/captcha/hcaptcha.html.
 
-Per-deployment configuration, nothing deployment-specific in code:
+Per-deployment configuration, all from the environment (nothing is read from or written to app_config):
 
-* ``HCAPTCHA_ENABLED`` (app_config, default off): when on, POST /api/v1/auth/tmp-login requires an
-  ``X-Captcha-Token`` header. Off, it behaves exactly as before. No other endpoint is gated.
-* ``HCAPTCHA_SITEKEY`` (env only, via get_secret): public, but deployment-bound like the secret it pairs with, so
-  it is never read from or seeded into app_config. Served in /api/v1/captcha/hcaptcha.html and sent to siteverify.
-* ``HCAPTCHA_SECRET`` (env only, via get_secret): never stored in app_config, never logged.
-* ``CAPTCHA_BYPASS_SERVICE_KEY`` (env only): trusted server-to-server callers (the MCP service, SDK
-  backends) skip the captcha by sending it in ``X-Service-Key``. Unset: nobody is exempt.
+* ``HCAPTCHA_ENABLED``: exactly ``true`` (case and surrounding spaces ignored) turns the page and the endpoint on;
+  anything else, unset included, leaves both answering 404. POST /api/v1/auth/tmp-login is never affected.
+* ``HCAPTCHA_SITEKEY``: public, served in the page and sent to siteverify.
+* ``HCAPTCHA_SECRET`` (get_secret): never logged.
 
 Every failure mode fails closed: a missing secret, an unreachable hCaptcha, a timeout, a non-200 answer or
 an unparseable body all count as a failed captcha. Neither the token nor the secret is ever logged.
 """
 
 import asyncio
-import hmac
+import os
 
 import httpx
 from loguru import logger
 
-from app.config.helper import MissingSecretError, get_config, get_secret
+from app.config.helper import MissingSecretError, get_secret
 
 HCAPTCHA_VERIFY_URL = "https://api.hcaptcha.com/siteverify"
 #: Total time allowed for one siteverify call (connect + send + read).
@@ -28,37 +25,24 @@ HCAPTCHA_TIMEOUT_SECONDS = 5.0
 #: Tokens longer than this are rejected without calling hCaptcha (real tokens are a few KB at most).
 MAX_CAPTCHA_TOKEN_LENGTH = 16384
 
-#: The only spellings of HCAPTCHA_ENABLED accepted as "on". Anything else, including a typo, is off.
-_TRUTHY = ("true", "1", "yes", "on")
 #: siteverify error-codes that mean our configuration is wrong rather than the user's answer.
 _MISCONFIGURATION_CODES = ("missing-input-secret", "invalid-input-secret", "sitekey-secret-mismatch",
                            "invalid-sitekey", "not-using-dummy-secret")
 
 
 def hcaptcha_enabled() -> bool:
-    """HCAPTCHA_ENABLED from app_config. Unset, blank or unrecognised means off."""
-    return str(get_config("HCAPTCHA_ENABLED") or "").strip().lower() in _TRUTHY
+    """HCAPTCHA_ENABLED from the environment (not a secret, so os.getenv; never app_config). Only "true" is on."""
+    return (os.getenv("HCAPTCHA_ENABLED") or "").strip().lower() == "true"
 
 
 def hcaptcha_sitekey() -> str:
-    """The public site key from the environment, or "" when this client has not configured hCaptcha.
+    """The public site key from the environment, or "" when this deployment has not configured hCaptcha.
 
     Env only (get_secret: no app_config read, no seeding into app_config), like HCAPTCHA_SECRET."""
     try:
         return get_secret("HCAPTCHA_SITEKEY").strip()
     except MissingSecretError:
         return ""
-
-
-def has_valid_service_key(provided: str | None) -> bool:
-    """True only when ``provided`` equals CAPTCHA_BYPASS_SERVICE_KEY (constant-time compare)."""
-    if not provided:
-        return False
-    try:
-        expected = get_secret("CAPTCHA_BYPASS_SERVICE_KEY")
-    except MissingSecretError:
-        return False
-    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _error_codes(body: dict) -> list[str]:

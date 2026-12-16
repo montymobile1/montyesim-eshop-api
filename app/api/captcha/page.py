@@ -5,7 +5,7 @@ into ``data-sitekey``, and an optional ``hl`` language into the api.js URL. Its 
 result to the app through the ``Captcha`` JavaScript channel; that script is allowed by the CSP through
 its sha256 hash, so no other inline script can run.
 
-A deployment that has not set HCAPTCHA_SITEKEY (env) answers 404: the feature is off there.
+404 unless HCAPTCHA_ENABLED=true (env, ``CaptchaFeatureRoute``), and 404 while HCAPTCHA_SITEKEY (env) is unset.
 """
 
 import base64
@@ -16,9 +16,10 @@ import re
 from fastapi import APIRouter, HTTPException
 from starlette.responses import HTMLResponse
 
+from app.api.captcha._route import CaptchaFeatureRoute
 from app.services.captcha_service import hcaptcha_sitekey
 
-router = APIRouter()
+router = APIRouter(route_class=CaptchaFeatureRoute)
 
 #: Relative to the /api/v1 router it is registered on (app/api/v1/__init__.py).
 HCAPTCHA_PAGE_PATH = "/captcha/hcaptcha.html"
