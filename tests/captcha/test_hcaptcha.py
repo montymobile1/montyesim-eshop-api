@@ -1,4 +1,5 @@
-"""hCaptcha: the public page, verify_hcaptcha and POST /api/v1/auth/tmp-login-captcha.
+"""hCaptcha: the public page, verify_hcaptcha, POST /api/v1/auth/tmp-login-captcha and the block on
+POST /api/v1/auth/tmp-login while the flag is on.
 
 app_config is a dict (``config``), the hCaptcha HTTP call goes to an httpx.MockTransport (``siteverify``) and
 Supabase is mocked (``supabase``): nothing here touches the network or a database. HCAPTCHA_ENABLED=true is set
@@ -144,6 +145,15 @@ def run(coro):
 
 def with_token(token=TOKEN, **extra):
     return {**DEVICE, "X-Captcha-Token": token, **extra}
+
+
+def tmp_login_with_the_flag_off(client, monkeypatch, body, headers):
+    """What /tmp-login answers today (flag off): the reference /tmp-login-captcha must match. Turns the flag back on."""
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "false")
+    try:
+        return client.post(TMP_LOGIN, json=body, headers=headers)
+    finally:
+        monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
 
 
 # --- The page ------------------------------------------------------------------------------------------------
@@ -421,8 +431,8 @@ def test_flag_on_from_app_config_only_still_404(client, config, supabase, siteve
     assert supabase == []
 
 
-def test_valid_token_returns_exactly_what_tmp_login_returns(client, supabase, siteverify):
-    expected = client.post(TMP_LOGIN, json=LOGIN_BODY, headers=DEVICE)
+def test_valid_token_returns_exactly_what_tmp_login_returns(client, supabase, siteverify, monkeypatch):
+    expected = tmp_login_with_the_flag_off(client, monkeypatch, LOGIN_BODY, DEVICE)
     response = client.post(TMP_LOGIN_CAPTCHA, json=LOGIN_BODY, headers=with_token())
     assert expected.status_code == 200, expected.text
     assert (response.status_code, response.json()) == (expected.status_code, expected.json())
@@ -447,7 +457,7 @@ def test_supabase_failure_is_the_same_error_as_tmp_login(client, supabase, sitev
         raise RuntimeError("supabase down")
 
     monkeypatch.setattr("app.services.auth_service.supabase_client", broken)
-    expected = client.post(TMP_LOGIN, json=LOGIN_BODY, headers=DEVICE)
+    expected = tmp_login_with_the_flag_off(client, monkeypatch, LOGIN_BODY, DEVICE)
     response = client.post(TMP_LOGIN_CAPTCHA, json=LOGIN_BODY, headers=with_token())
     assert expected.status_code == 400
     assert (response.status_code, response.json()) == (expected.status_code, expected.json())
@@ -519,9 +529,10 @@ def test_remoteip_is_the_real_client_ip_not_a_spoofed_header(client, supabase, s
     (LOGIN_BODY, {"X-Captcha-Token": TOKEN}),                  # no X-Device-ID
     ({"email": "not-an-email"}, with_token()),                 # same email validation as /tmp-login
 ])
-def test_invalid_requests_fail_like_tmp_login_without_spending_the_token(client, supabase, siteverify, body,
-                                                                         headers):
-    expected = client.post(TMP_LOGIN, json=body, headers={k: v for k, v in headers.items() if k != "X-Captcha-Token"})
+def test_invalid_requests_fail_like_tmp_login_without_spending_the_token(client, supabase, siteverify, monkeypatch,
+                                                                         body, headers):
+    expected = tmp_login_with_the_flag_off(client, monkeypatch, body,
+                                           {k: v for k, v in headers.items() if k != "X-Captcha-Token"})
     response = client.post(TMP_LOGIN_CAPTCHA, json=body, headers=headers)
     assert expected.status_code != 200
     assert (response.status_code, response.json()) == (expected.status_code, expected.json())
@@ -544,21 +555,81 @@ def test_new_endpoint_and_page_are_not_in_openapi(client):
 def test_served_captcha_routes_keep_the_feature_route_class(client):
     from app.api.captcha._route import CaptchaFeatureRoute
     served = {route.path for route in client.app.routes if isinstance(route, CaptchaFeatureRoute)}
-    assert served == {TMP_LOGIN_CAPTCHA, PAGE}
+    assert served == {TMP_LOGIN_CAPTCHA, PAGE, TMP_LOGIN}
 
 
-# --- /tmp-login and the rest of /auth are untouched ---------------------------------------------------------
+# --- /tmp-login: as today with the flag off, blocked with the flag on ------------------------------------------
 
 
-@pytest.mark.parametrize("flag", ["true", None])
-def test_tmp_login_needs_no_token_whatever_the_flag(client, supabase, siteverify, monkeypatch, flag):
+@pytest.mark.parametrize("flag", [None, "", "false", "1", "yes"])
+def test_flag_off_tmp_login_works_as_today_with_and_without_a_token(client, supabase, siteverify, monkeypatch,
+                                                                     flag):
     monkeypatch.delenv("HCAPTCHA_ENABLED")
     if flag is not None:
         monkeypatch.setenv("HCAPTCHA_ENABLED", flag)
-    for headers in (DEVICE, with_token("garbage")):
-        response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers=headers)
-        assert response.status_code == 200, response.text
-    assert len(supabase) == 2 and siteverify.calls == []
+    responses = [client.post(TMP_LOGIN, json=LOGIN_BODY, headers=headers)
+                 for headers in (DEVICE, with_token(), with_token("garbage"))]
+    assert [r.status_code for r in responses] == [200, 200, 200], [r.text for r in responses]
+    assert responses[0].json() == responses[1].json() == responses[2].json()
+    assert responses[0].json()["data"]["access_token"] == "access-1"
+    assert len(supabase) == 3 and siteverify.calls == []
+
+
+def test_flag_off_tmp_login_validation_is_as_today(client, supabase, monkeypatch):
+    monkeypatch.delenv("HCAPTCHA_ENABLED")
+    assert client.post(TMP_LOGIN, json=LOGIN_BODY).status_code == 400            # no X-Device-ID
+    assert "captcha" not in client.post(TMP_LOGIN, json=LOGIN_BODY).text.lower()
+    assert client.post(TMP_LOGIN, json={"email": "x"}, headers=DEVICE).status_code != 200
+    assert supabase == []
+
+
+@pytest.mark.parametrize("headers", [DEVICE, with_token(), {}])
+@pytest.mark.parametrize("body", [LOGIN_BODY, {"email": "not-an-email"}, None])
+def test_flag_on_tmp_login_is_403_captcha_login_required(client, supabase, siteverify, headers, body):
+    """Blocked before any validation, whatever the headers or body, even with a valid captcha token."""
+    response = client.post(TMP_LOGIN, json=body, headers=headers)
+    assert response.status_code == 403
+    payload = response.json()
+    assert payload["developerMessage"] == "use /tmp-login-captcha"
+    assert payload["title"] == "Guest login now requires a captcha. Please update the app."
+    assert supabase == [] and siteverify.calls == []
+
+
+@pytest.mark.parametrize("language,title", [
+    ("ar", "يتطلب تسجيل الدخول كزائر الآن اختبار التحقق (Captcha). يرجى تحديث التطبيق."),
+    ("ar-SA", "يتطلب تسجيل الدخول كزائر الآن اختبار التحقق (Captcha). يرجى تحديث التطبيق."),
+    ("en", "Guest login now requires a captcha. Please update the app."),
+    ("fr", "Guest login now requires a captcha. Please update the app."),
+])
+def test_captcha_login_required_is_translated(client, supabase, language, title):
+    response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "Accept-Language": language})
+    assert (response.status_code, response.json()["title"]) == (403, title)
+
+
+def test_flag_on_tmp_login_captcha_still_works_with_the_same_body(client, supabase, siteverify, monkeypatch):
+    """The block is on the /tmp-login route only: /tmp-login-captcha calls authentication.temporary_login()
+    directly and answers exactly what /tmp-login answered with the flag off."""
+    expected = tmp_login_with_the_flag_off(client, monkeypatch, LOGIN_BODY, DEVICE)
+    assert client.post(TMP_LOGIN, json=LOGIN_BODY, headers=DEVICE).status_code == 403
+    response = client.post(TMP_LOGIN_CAPTCHA, json=LOGIN_BODY, headers=with_token())
+    assert expected.status_code == 200
+    assert (response.status_code, response.json()) == (200, expected.json())
+    assert len(supabase) == 2 and supabase[0] == supabase[1]
+
+
+def test_flag_on_other_methods_on_tmp_login_are_unchanged(client):
+    assert client.get(TMP_LOGIN).status_code == 405
+
+
+def test_block_is_registered_before_the_tmp_login_route(client):
+    from app.api.captcha._route import CaptchaFeatureRoute
+    routes = [route for route in client.app.routes if getattr(route, "path", None) == TMP_LOGIN]
+    assert len(routes) == 2
+    assert isinstance(routes[0], CaptchaFeatureRoute) and not isinstance(routes[1], CaptchaFeatureRoute)
+    assert routes[1].endpoint.__module__ == "app.api.v1.authentication"
+
+
+# --- The rest of /auth is untouched ----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("path,method", [("/api/v1/auth/login", "login"), ("/api/v1/auth/resend-otp", "resend_otp")])

@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from app.api.captcha.login import router as captcha_login_router
 from app.api.captcha.page import router as captcha_page_router
+from app.api.captcha.tmp_login_block import router as captcha_tmp_login_block_router
 from app.api.v1.admin import router as admin_routes
 from app.api.v1.application import router as app_routes
 from app.api.v1.authentication import router as auth_routes
@@ -20,6 +21,9 @@ router = APIRouter()
 router.include_router(health_check_router, tags=["healthcheck"])
 router.include_router(home_routes, prefix="/home", tags=["Home"])
 router.include_router(app_routes, prefix="/app", tags=["App"])
+# hCaptcha: while HCAPTCHA_ENABLED=true this answers POST /auth/tmp-login with 403 (use /auth/tmp-login-captcha);
+# while it is off it never matches. Must be included before auth_routes. See app/api/captcha/tmp_login_block.py.
+router.include_router(captcha_tmp_login_block_router, prefix="/auth", tags=["Auth"])
 router.include_router(auth_routes, prefix="/auth", tags=["Auth"])
 router.include_router(bundle_routes, prefix="/bundles", tags=["Bundles"])
 router.include_router(notification_routes, prefix="/callback", tags=["Callback"])
@@ -34,6 +38,6 @@ router.include_router(mcp_user_bundle_routes, prefix="/mcp/user", tags=["MCP"])
 # and their own auth (admin_security.py); no route above is affected.
 router.include_router(admin_routes, prefix="/admin", tags=["Admin"])
 # hCaptcha (docs/hcaptcha.md): POST /auth/tmp-login-captcha and GET /captcha/hcaptcha.html, both 404 unless
-# HCAPTCHA_ENABLED=true in the environment, both left out of the OpenAPI schema. /auth/tmp-login is not touched.
+# HCAPTCHA_ENABLED=true in the environment, both left out of the OpenAPI schema.
 router.include_router(captcha_login_router, prefix="/auth", tags=["Auth"])
 router.include_router(captcha_page_router)

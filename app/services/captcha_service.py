@@ -2,8 +2,9 @@
 
 Per-deployment configuration, all from the environment (nothing is read from or written to app_config):
 
-* ``HCAPTCHA_ENABLED``: exactly ``true`` (case and surrounding spaces ignored) turns the page and the endpoint on;
-  anything else, unset included, leaves both answering 404. POST /api/v1/auth/tmp-login is never affected.
+* ``HCAPTCHA_ENABLED``: exactly ``true`` (case and surrounding spaces ignored) turns the page and the endpoint on
+  and blocks POST /api/v1/auth/tmp-login (403); anything else, unset included, leaves the page and the endpoint
+  answering 404 and /tmp-login as before.
 * ``HCAPTCHA_SITEKEY``: public, served in the page and sent to siteverify.
 * ``HCAPTCHA_SECRET`` (get_secret): never logged.
 
