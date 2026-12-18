@@ -1,4 +1,5 @@
-"""hCaptcha: the public page, verify_hcaptcha, the service-key bypass and the gate on POST /api/v1/auth/tmp-login.
+"""hCaptcha: the public page, verify_hcaptcha, the service-key bypass and the check on POST /api/v1/auth/tmp-login
+(declared on that route in app/api/v1/authentication.py).
 
 HCAPTCHA_ENABLED is read from the environment (monkeypatch.setenv); app_config is a dict (``config``) only to prove
 it is never used. The hCaptcha HTTP call goes to an httpx.MockTransport (``siteverify``), and the AuthService
@@ -612,39 +613,22 @@ def test_gate_does_not_change_the_tmp_login_openapi_contract(client):
     assert names == {"x-device-id"}
 
 
-def test_authentication_module_is_not_edited_for_the_gate():
-    """The gate is attached from the captcha module; the auth routes module does not mention it."""
-    source = (Path(__file__).resolve().parents[2] / "app/api/v1/authentication.py").read_text(encoding="utf-8")
-    assert "captcha" not in source.lower()
+def test_the_check_is_declared_on_the_tmp_login_route_itself():
+    """In authentication.py, on POST /tmp-login only: not attached from outside, absent from /login and
+    /resend-otp."""
+    from app.api.v1 import authentication
+    from app.dependencies.captcha import require_captcha
+
+    declared = {(route.path, tuple(sorted(route.methods))): [dep.dependency for dep in route.dependencies]
+                for route in authentication.router.routes}
+    assert require_captcha in declared[("/tmp-login", ("POST",))]
+    assert [path for path, deps in declared.items() if require_captcha in deps] == [("/tmp-login", ("POST",))]
+    assert require_captcha not in declared[("/login", ("POST",))]
+    assert require_captcha not in declared[("/resend-otp", ("POST",))]
 
 
-def test_gate_attachment_fails_loudly_when_the_route_is_missing():
-    from fastapi import APIRouter
-
-    from app.dependencies.captcha import gate_anonymous_login
-    with pytest.raises(RuntimeError, match="/tmp-login"):
-        gate_anonymous_login(APIRouter())
-
-
-def test_gate_attachment_is_idempotent_and_touches_only_tmp_login():
-    from fastapi import APIRouter, Depends
-
-    from app.dependencies.captcha import gate_anonymous_login, require_captcha
-
-    def other_dependency():
-        return None
-
-    auth = APIRouter()
-
-    @auth.post("/tmp-login", dependencies=[Depends(other_dependency)])
-    async def tmp_login():
-        return None
-
-    @auth.post("/login", dependencies=[Depends(other_dependency)])
-    async def login():
-        return None
-
-    gate_anonymous_login(auth)
-    gate_anonymous_login(auth)
-    by_path = {route.path: [dep.dependency for dep in route.dependencies] for route in auth.routes}
-    assert by_path == {"/tmp-login": [other_dependency, require_captcha], "/login": [other_dependency]}
+def test_nothing_attaches_the_check_from_outside():
+    import app.dependencies.captcha as captcha
+    assert not hasattr(captcha, "gate_anonymous_login")
+    source = (Path(__file__).resolve().parents[2] / "app/api/v1/__init__.py").read_text(encoding="utf-8")
+    assert "require_captcha" not in source and "gate_anonymous_login" not in source

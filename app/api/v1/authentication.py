@@ -3,6 +3,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Request
 
+from app.dependencies.captcha import require_captcha
 from app.dependencies.security import refresh_token, bearer_token, device_token
 from app.models.user import UserModel
 from app.schemas.auth import LoginRequest, VerifyOtpRequest, AuthResponseDTO, UpdateUserInfoRequest
@@ -26,7 +27,7 @@ async def login(login_request: LoginRequest, x_device_id: str = Header(None),
     return await service.resend_otp(login_request=login_request,language=accept_language)
 
 
-@router.post("/tmp-login", response_model=Response[AuthResponseDTO], dependencies=[Depends(device_token)])
+@router.post("/tmp-login", response_model=Response[AuthResponseDTO], dependencies=[Depends(device_token), Depends(require_captcha)])
 async def temporary_login(login_request: LoginRequest, x_device_id: str = Header(None)) -> Response[AuthResponseDTO]:
     return await service.temporary_login(login_request, x_device_id)
 

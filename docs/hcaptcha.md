@@ -9,6 +9,9 @@ deployment through environment variables and off by default: a deployment that s
 | `true` | Requires `X-Captcha-Token` (400 `captcha_required` / 403 `captcha_failed`), then the normal flow and response. |
 | anything else, or unset (default) | Exactly as before: no token needed, a token sent anyway is ignored. |
 
+The check is `require_captcha` (`app/dependencies/captcha.py`), declared on the `/tmp-login` route in
+`app/api/v1/authentication.py`; it returns immediately when the flag is off.
+
 ## For the mobile team
 
 **Page URL** (open it top-level in the WebView, no auth, no headers needed):
