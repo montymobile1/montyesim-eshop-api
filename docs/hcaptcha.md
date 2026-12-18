@@ -1,8 +1,16 @@
 # hCaptcha on the anonymous login
 
 hCaptcha can protect **`POST /api/v1/auth/tmp-login`** (anonymous login) and nothing else. It is configured per
-deployment and off by default: a deployment that sets nothing sees no change. `/auth/login`, `/auth/resend-otp`,
-`/auth/verify_otp` and every other endpoint never require a captcha.
+deployment through environment variables and off by default: a deployment that sets nothing sees no change.
+`/auth/login`, `/auth/resend-otp`, `/auth/verify_otp` and every other endpoint never require a captcha.
+
+| `HCAPTCHA_ENABLED` (env) | `POST /api/v1/auth/tmp-login` |
+|---|---|
+| `true` | Requires `X-Captcha-Token` (400 `captcha_required` / 403 `captcha_failed`), then the normal flow and response. |
+| anything else, or unset (default) | Exactly as before: no token needed, a token sent anyway is ignored. |
+
+The check is `require_captcha` (`app/dependencies/captcha.py`), declared on the `/tmp-login` route in
+`app/api/v1/authentication.py`; it returns immediately when the flag is off.
 
 ## For the mobile team
 
@@ -47,23 +55,18 @@ If the portal calls `/auth/tmp-login`, use hCaptcha's own JS widget with the sam
 
 ## For operators (per deployment)
 
-**Environment variables** (env only: never read from or written to app_config)
+All settings are **environment variables**, never read from or written to app_config:
 
 | Setting | Notes |
 |---|---|
+| `HCAPTCHA_ENABLED` | `true` (case-insensitive) turns the captcha on for `/auth/tmp-login` on this deployment. Anything else, or unset, is off. Turn it on only after every caller of `/auth/tmp-login` there sends a token (or the service key), or their anonymous logins start failing with 400. |
 | `HCAPTCHA_SITEKEY` | Public site key (not a secret). Empty or unset: the page is 404. |
 | `HCAPTCHA_SECRET` | Required when the flag is on. Never logged. |
 | `CAPTCHA_BYPASS_SERVICE_KEY` | Optional. Trusted server-to-server callers (MCP service, SDK backends) send it as `X-Service-Key` to skip the captcha. Unset: nobody is exempt. Never put it in an app or web page. |
-
-**app_config flag**
-
-| Setting | Notes |
-|---|---|
-| `HCAPTCHA_ENABLED` | Default off (`true`/`1`/`yes`/`on` = on). Turns the captcha on for `/auth/tmp-login` on this deployment only. Turn it on only after every caller of `/auth/tmp-login` there sends a token (or the service key), or their anonymous logins start failing with 400. |
 
 The captcha fails closed: with the flag on, a missing `HCAPTCHA_SECRET`, a timeout (5 s) or an hCaptcha outage refuses
 the anonymous login (403) and logs a warning. Only hCaptcha's `error-codes` are logged, never the token or the secret.
 
 Rollout: set `HCAPTCHA_SITEKEY` + `HCAPTCHA_SECRET` → ship app (and web) builds that send the token on `/tmp-login` →
 if a server-side caller uses `/tmp-login`, set `CAPTCHA_BYPASS_SERVICE_KEY` on both sides → set `HCAPTCHA_ENABLED=true`
-in that deployment's app_config.
+in that deployment's environment. To roll back, unset it (or set anything other than `true`).

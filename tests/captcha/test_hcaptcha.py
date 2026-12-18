@@ -1,7 +1,9 @@
-"""hCaptcha: the public page, verify_hcaptcha, the service-key bypass and the gate on POST /api/v1/auth/tmp-login.
+"""hCaptcha: the public page, verify_hcaptcha, the service-key bypass and the check on POST /api/v1/auth/tmp-login
+(declared on that route in app/api/v1/authentication.py).
 
-app_config is a dict (``config``), the hCaptcha HTTP call goes to an httpx.MockTransport (``siteverify``), and
-the AuthService behind the routes is mocked: nothing here touches the network or a database.
+HCAPTCHA_ENABLED is read from the environment (monkeypatch.setenv); app_config is a dict (``config``) only to prove
+it is never used. The hCaptcha HTTP call goes to an httpx.MockTransport (``siteverify``), and the AuthService
+(``auth_service``) or Supabase (``supabase``) behind the routes is mocked: nothing touches the network or a database.
 """
 
 import asyncio
@@ -114,6 +116,26 @@ def auth_service(monkeypatch):
     for name, mock in vars(mocks).items():
         monkeypatch.setattr(authentication.service, name, mock)
     return mocks
+
+
+@pytest.fixture
+def supabase(monkeypatch):
+    """Supabase behind AuthService.temporary_login: no user row, and an anonymous sign-in that records its
+    payload. The real AuthService / DtoMapper code runs, so the response is the one /tmp-login builds today."""
+    from app.api.v1 import authentication
+    calls: list[dict] = []
+
+    def sign_in_anonymously(payload):
+        calls.append(payload)
+        metadata = dict(payload["options"]["data"])
+        return SimpleNamespace(user=SimpleNamespace(id="anon-user-1", email="", user_metadata=metadata),
+                               session=SimpleNamespace(access_token="access-1", refresh_token="refresh-1"))
+
+    user_repo = SimpleNamespace(get_first_by=lambda where=None, **kwargs: None)
+    monkeypatch.setattr(authentication.service, "_AuthService__user_repo", user_repo)
+    monkeypatch.setattr("app.services.auth_service.supabase_client",
+                        lambda: SimpleNamespace(auth=SimpleNamespace(sign_in_anonymously=sign_in_anonymously)))
+    return calls
 
 
 def run(coro):
@@ -371,31 +393,70 @@ def test_service_key_is_never_read_from_app_config(config):
 NOT_GATED = [("/api/v1/auth/login", "login"), ("/api/v1/auth/resend-otp", "resend_otp")]
 
 
-@pytest.mark.parametrize("flag", [None, "", "false", "0", "off", "ture"])
-def test_flag_off_keeps_the_old_behaviour(client, config, auth_service, siteverify, flag):
+@pytest.mark.parametrize("flag,on", [("true", True), ("TRUE", True), (" True ", True), (None, False), ("", False),
+                                     ("false", False), ("1", False), ("yes", False), ("on", False), ("ture", False)])
+def test_only_true_in_the_environment_turns_the_flag_on(monkeypatch, flag, on):
     if flag is not None:
-        config["HCAPTCHA_ENABLED"] = flag
-    for headers in (DEVICE, {**DEVICE, "X-Captcha-Token": "garbage"}):
-        response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers=headers)
-        assert response.status_code == 200, response.text
-    assert auth_service.temporary_login.await_count == 2
+        monkeypatch.setenv("HCAPTCHA_ENABLED", flag)
+    assert captcha_service.hcaptcha_enabled() is on
+
+
+def test_flag_is_never_read_from_app_config(client, config, auth_service, siteverify):
+    """A HCAPTCHA_ENABLED row in app_config is ignored: without the env var /tmp-login needs no token."""
+    config["HCAPTCHA_ENABLED"] = "true"
+    assert captcha_service.hcaptcha_enabled() is False
+    assert client.post(TMP_LOGIN, json=LOGIN_BODY, headers=DEVICE).status_code == 200
     assert siteverify.calls == []
 
 
-@pytest.mark.parametrize("flag", ["true", "TRUE", " True ", "1", "yes", "on"])
-def test_flag_spellings_that_mean_on(client, config, auth_service, siteverify, flag):
-    config["HCAPTCHA_ENABLED"] = flag
-    assert client.post(TMP_LOGIN, json=LOGIN_BODY, headers=DEVICE).status_code == 400
-
-
-def test_flag_can_come_from_the_environment(client, auth_service, siteverify, monkeypatch):
+def test_flag_is_never_seeded_into_app_config(monkeypatch):
+    from app.repo.config_repo import ConfigRepo
+    reads, writes = [], []
+    monkeypatch.setattr(ConfigRepo, "get_first_by", lambda self, where=None, *a, **k: reads.append(where) or None)
+    monkeypatch.setattr(ConfigRepo, "insert_if_absent", lambda self, *a, **k: writes.append((a, k)), raising=False)
     monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
-    assert client.post(TMP_LOGIN, json=LOGIN_BODY, headers=DEVICE).status_code == 400
+    assert captcha_service.hcaptcha_enabled() is True
+    assert reads == [] and writes == []
+
+
+@pytest.mark.parametrize("flag", [None, "", "false", "1", "ture"])
+def test_flag_off_tmp_login_works_with_no_valid_or_garbage_token(client, supabase, siteverify, monkeypatch, flag):
+    """Today's /tmp-login, with the real AuthService code and Supabase mocked: the token header is ignored."""
+    if flag is not None:
+        monkeypatch.setenv("HCAPTCHA_ENABLED", flag)
+    responses = [client.post(TMP_LOGIN, json=LOGIN_BODY, headers=headers)
+                 for headers in (DEVICE, {**DEVICE, "X-Captcha-Token": TOKEN}, {**DEVICE, "X-Captcha-Token": "garbage"})]
+    assert [r.status_code for r in responses] == [200, 200, 200], [r.text for r in responses]
+    assert responses[0].json() == responses[1].json() == responses[2].json()
+    assert responses[0].json()["data"]["access_token"] == "access-1"
+    assert len(supabase) == 3 and siteverify.calls == []
+
+
+def test_flag_on_valid_token_gives_the_same_response_as_todays_tmp_login(client, supabase, siteverify, monkeypatch):
+    today = client.post(TMP_LOGIN, json=LOGIN_BODY, headers=DEVICE)   # flag unset
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
+    response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Captcha-Token": TOKEN})
+    assert today.status_code == 200, today.text
+    assert (response.status_code, response.json()) == (today.status_code, today.json())
+    assert len(supabase) == 2 and supabase[0] == supabase[1]
+    assert len(siteverify.calls) == 1 and siteverify.form()["response"] == TOKEN
+
+
+def test_flag_on_supabase_failure_is_the_same_error_as_today(client, supabase, siteverify, monkeypatch):
+    def broken():
+        raise RuntimeError("supabase down")
+
+    monkeypatch.setattr("app.services.auth_service.supabase_client", broken)
+    today = client.post(TMP_LOGIN, json=LOGIN_BODY, headers=DEVICE)
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
+    response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Captcha-Token": TOKEN})
+    assert today.status_code == 400
+    assert (response.status_code, response.json()) == (today.status_code, today.json())
 
 
 @pytest.mark.parametrize("token", [None, "", "   "])
-def test_flag_on_without_token_is_400_captcha_required(client, config, auth_service, siteverify, token):
-    config["HCAPTCHA_ENABLED"] = "true"
+def test_flag_on_without_token_is_400_captcha_required(client, config, auth_service, siteverify, token, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     headers = DEVICE if token is None else {**DEVICE, "X-Captcha-Token": token}
     response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers=headers)
     assert response.status_code == 400
@@ -406,8 +467,8 @@ def test_flag_on_without_token_is_400_captcha_required(client, config, auth_serv
     assert siteverify.calls == []
 
 
-def test_flag_on_with_a_rejected_token_is_403_captcha_failed(client, config, auth_service, siteverify):
-    config["HCAPTCHA_ENABLED"] = "true"
+def test_flag_on_with_a_rejected_token_is_403_captcha_failed(client, config, auth_service, siteverify, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     siteverify.answer = httpx.Response(200, json={"success": False, "error-codes": ["invalid-input-response"]})
     response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Captcha-Token": TOKEN})
     assert response.status_code == 403  # not rewritten to 401 by the HTTPException handler
@@ -417,16 +478,16 @@ def test_flag_on_with_a_rejected_token_is_403_captcha_failed(client, config, aut
     auth_service.temporary_login.assert_not_awaited()
 
 
-def test_flag_on_with_a_valid_token_passes(client, config, auth_service, siteverify):
-    config["HCAPTCHA_ENABLED"] = "true"
+def test_flag_on_with_a_valid_token_passes(client, config, auth_service, siteverify, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Captcha-Token": TOKEN})
     assert response.status_code == 200, response.text
     auth_service.temporary_login.assert_awaited_once()
     assert siteverify.form()["response"] == TOKEN
 
 
-def test_flag_on_and_hcaptcha_unreachable_is_403(client, config, auth_service, siteverify, logs):
-    config["HCAPTCHA_ENABLED"] = "true"
+def test_flag_on_and_hcaptcha_unreachable_is_403(client, config, auth_service, siteverify, logs, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     siteverify.answer = httpx.ConnectTimeout("down")
     response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Captcha-Token": TOKEN})
     assert response.status_code == 403
@@ -436,7 +497,7 @@ def test_flag_on_and_hcaptcha_unreachable_is_403(client, config, auth_service, s
 
 
 def test_flag_on_without_secret_is_403(client, config, auth_service, siteverify, monkeypatch):
-    config["HCAPTCHA_ENABLED"] = "true"
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     monkeypatch.delenv("HCAPTCHA_SECRET")
     response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Captcha-Token": TOKEN})
     assert response.status_code == 403
@@ -448,8 +509,8 @@ def test_flag_on_without_secret_is_403(client, config, auth_service, siteverify,
     ("ar-SA", "يرجى إكمال اختبار التحقق (Captcha).", "فشل اختبار التحقق (Captcha). يرجى المحاولة مرة أخرى."),
     ("fr", "Please complete the captcha challenge.", "Captcha verification failed. Please try again."),
 ])
-def test_captcha_errors_are_translated(client, config, auth_service, siteverify, language, required, failed):
-    config["HCAPTCHA_ENABLED"] = "true"
+def test_captcha_errors_are_translated(client, config, auth_service, siteverify, language, required, failed, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "Accept-Language": language})
     assert (response.status_code, response.json()["title"]) == (400, required)
     siteverify.answer = httpx.Response(200, json={"success": False})
@@ -459,8 +520,8 @@ def test_captcha_errors_are_translated(client, config, auth_service, siteverify,
     assert response.json()["developerMessage"] == "captcha_failed"
 
 
-def test_remoteip_is_the_real_client_ip_not_a_spoofed_header(client, config, auth_service, siteverify):
-    config["HCAPTCHA_ENABLED"] = "true"
+def test_remoteip_is_the_real_client_ip_not_a_spoofed_header(client, config, auth_service, siteverify, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     client.post(TMP_LOGIN, json=LOGIN_BODY, headers={
         **DEVICE, "X-Captcha-Token": TOKEN, "CF-Connecting-IP": "198.51.100.23",
         "X-Real-IP": "6.6.6.6", "X-Forwarded-For": "6.6.6.6, 203.0.113.9"})
@@ -468,10 +529,10 @@ def test_remoteip_is_the_real_client_ip_not_a_spoofed_header(client, config, aut
 
 
 def test_missing_device_id_with_the_flag_on_still_never_reaches_the_endpoint(client, config, auth_service,
-                                                                            siteverify):
+                                                                            siteverify, monkeypatch):
     """FastAPI resolves every dependency before it reports header validation errors, so with the flag on a
     request without X-Device-ID gets captcha_required (the gate never skips itself). Either way: 400, no login."""
-    config["HCAPTCHA_ENABLED"] = "true"
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     response = client.post(TMP_LOGIN, json=LOGIN_BODY)
     assert response.status_code == 400
     assert response.json()["developerMessage"] == "captcha_required"
@@ -490,7 +551,7 @@ def test_missing_device_id_with_the_flag_off_is_the_old_validation_error(client,
 
 
 def test_valid_service_key_skips_the_captcha(client, config, auth_service, siteverify, monkeypatch):
-    config["HCAPTCHA_ENABLED"] = "true"
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     monkeypatch.setenv("CAPTCHA_BYPASS_SERVICE_KEY", SERVICE_KEY)
     response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Service-Key": SERVICE_KEY})
     assert response.status_code == 200, response.text
@@ -499,22 +560,22 @@ def test_valid_service_key_skips_the_captcha(client, config, auth_service, sitev
 
 
 def test_wrong_service_key_still_needs_a_captcha(client, config, auth_service, siteverify, monkeypatch):
-    config["HCAPTCHA_ENABLED"] = "true"
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     monkeypatch.setenv("CAPTCHA_BYPASS_SERVICE_KEY", SERVICE_KEY)
     response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Service-Key": "nope"})
     assert response.status_code == 400
     auth_service.temporary_login.assert_not_awaited()
 
 
-def test_no_bypass_secret_means_nobody_is_exempt(client, config, auth_service, siteverify):
-    config["HCAPTCHA_ENABLED"] = "true"
+def test_no_bypass_secret_means_nobody_is_exempt(client, config, auth_service, siteverify, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     response = client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Service-Key": SERVICE_KEY})
     assert response.status_code == 400
     auth_service.temporary_login.assert_not_awaited()
 
 
 def test_service_key_is_not_logged(client, config, auth_service, siteverify, monkeypatch, logs):
-    config["HCAPTCHA_ENABLED"] = "true"
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     monkeypatch.setenv("CAPTCHA_BYPASS_SERVICE_KEY", SERVICE_KEY)
     client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Service-Key": SERVICE_KEY})
     client.post(TMP_LOGIN, json=LOGIN_BODY, headers={**DEVICE, "X-Service-Key": SERVICE_KEY + "x"})
@@ -526,8 +587,8 @@ def test_service_key_is_not_logged(client, config, auth_service, siteverify, mon
 
 @pytest.mark.parametrize("path,method", NOT_GATED)
 def test_login_and_resend_otp_are_not_gated_even_with_the_flag_on(client, config, auth_service, siteverify,
-                                                                  path, method):
-    config["HCAPTCHA_ENABLED"] = "true"
+                                                                  path, method, monkeypatch):
+    monkeypatch.setenv("HCAPTCHA_ENABLED", "true")
     response = client.post(path, json=LOGIN_BODY, headers=DEVICE)
     assert response.status_code == 200, response.text
     getattr(auth_service, method).assert_awaited_once()
@@ -552,39 +613,22 @@ def test_gate_does_not_change_the_tmp_login_openapi_contract(client):
     assert names == {"x-device-id"}
 
 
-def test_authentication_module_is_not_edited_for_the_gate():
-    """The gate is attached from the captcha module; the auth routes module does not mention it."""
-    source = (Path(__file__).resolve().parents[2] / "app/api/v1/authentication.py").read_text(encoding="utf-8")
-    assert "captcha" not in source.lower()
+def test_the_check_is_declared_on_the_tmp_login_route_itself():
+    """In authentication.py, on POST /tmp-login only: not attached from outside, absent from /login and
+    /resend-otp."""
+    from app.api.v1 import authentication
+    from app.dependencies.captcha import require_captcha
+
+    declared = {(route.path, tuple(sorted(route.methods))): [dep.dependency for dep in route.dependencies]
+                for route in authentication.router.routes}
+    assert require_captcha in declared[("/tmp-login", ("POST",))]
+    assert [path for path, deps in declared.items() if require_captcha in deps] == [("/tmp-login", ("POST",))]
+    assert require_captcha not in declared[("/login", ("POST",))]
+    assert require_captcha not in declared[("/resend-otp", ("POST",))]
 
 
-def test_gate_attachment_fails_loudly_when_the_route_is_missing():
-    from fastapi import APIRouter
-
-    from app.dependencies.captcha import gate_anonymous_login
-    with pytest.raises(RuntimeError, match="/tmp-login"):
-        gate_anonymous_login(APIRouter())
-
-
-def test_gate_attachment_is_idempotent_and_touches_only_tmp_login():
-    from fastapi import APIRouter, Depends
-
-    from app.dependencies.captcha import gate_anonymous_login, require_captcha
-
-    def other_dependency():
-        return None
-
-    auth = APIRouter()
-
-    @auth.post("/tmp-login", dependencies=[Depends(other_dependency)])
-    async def tmp_login():
-        return None
-
-    @auth.post("/login", dependencies=[Depends(other_dependency)])
-    async def login():
-        return None
-
-    gate_anonymous_login(auth)
-    gate_anonymous_login(auth)
-    by_path = {route.path: [dep.dependency for dep in route.dependencies] for route in auth.routes}
-    assert by_path == {"/tmp-login": [other_dependency, require_captcha], "/login": [other_dependency]}
+def test_nothing_attaches_the_check_from_outside():
+    import app.dependencies.captcha as captcha
+    assert not hasattr(captcha, "gate_anonymous_login")
+    source = (Path(__file__).resolve().parents[2] / "app/api/v1/__init__.py").read_text(encoding="utf-8")
+    assert "require_captcha" not in source and "gate_anonymous_login" not in source
