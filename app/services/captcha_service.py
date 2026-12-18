@@ -2,7 +2,8 @@
 
 Per-deployment configuration, nothing deployment-specific in code:
 
-* ``HCAPTCHA_ENABLED`` (app_config, default off): when on, POST /api/v1/auth/tmp-login requires an
+* ``HCAPTCHA_ENABLED`` (env only, default off): exactly ``true`` (case and surrounding spaces ignored) turns it on;
+  anything else, unset included, is off. When on, POST /api/v1/auth/tmp-login requires an
   ``X-Captcha-Token`` header. Off, it behaves exactly as before. No other endpoint is gated.
 * ``HCAPTCHA_SITEKEY`` (env only, via get_secret): public, but deployment-bound like the secret it pairs with, so
   it is never read from or seeded into app_config. Served in /api/v1/captcha/hcaptcha.html and sent to siteverify.
@@ -16,11 +17,12 @@ an unparseable body all count as a failed captcha. Neither the token nor the sec
 
 import asyncio
 import hmac
+import os
 
 import httpx
 from loguru import logger
 
-from app.config.helper import MissingSecretError, get_config, get_secret
+from app.config.helper import MissingSecretError, get_secret
 
 HCAPTCHA_VERIFY_URL = "https://api.hcaptcha.com/siteverify"
 #: Total time allowed for one siteverify call (connect + send + read).
@@ -28,16 +30,15 @@ HCAPTCHA_TIMEOUT_SECONDS = 5.0
 #: Tokens longer than this are rejected without calling hCaptcha (real tokens are a few KB at most).
 MAX_CAPTCHA_TOKEN_LENGTH = 16384
 
-#: The only spellings of HCAPTCHA_ENABLED accepted as "on". Anything else, including a typo, is off.
-_TRUTHY = ("true", "1", "yes", "on")
 #: siteverify error-codes that mean our configuration is wrong rather than the user's answer.
 _MISCONFIGURATION_CODES = ("missing-input-secret", "invalid-input-secret", "sitekey-secret-mismatch",
                            "invalid-sitekey", "not-using-dummy-secret")
 
 
 def hcaptcha_enabled() -> bool:
-    """HCAPTCHA_ENABLED from app_config. Unset, blank or unrecognised means off."""
-    return str(get_config("HCAPTCHA_ENABLED") or "").strip().lower() in _TRUTHY
+    """HCAPTCHA_ENABLED from the environment (not a secret, so os.getenv; never read from or written to app_config).
+    Only "true" is on."""
+    return (os.getenv("HCAPTCHA_ENABLED") or "").strip().lower() == "true"
 
 
 def hcaptcha_sitekey() -> str:
