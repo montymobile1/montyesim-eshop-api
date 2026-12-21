@@ -12,12 +12,12 @@ from soupsieve.util import lower
 from app.config.config import STRIPE_WEBHOOK_SECRET, esim_hub_service_instance, send_email, get_email_template
 from app.config.constants import PaymentIntentEvents, UserWalletTransactionSource
 from app.config.db import PaymentTypeEnum
-from app.config.helper import get_config, get_secret
+from app.config.helper import MissingSecretError, get_config, get_secret
 from app.config.notification_types import send_consumption_80_bundle_notification, \
     send_consumption_100_bundle_notification, send_plan_started_notification, \
     send_wallet_top_up_failed_notification
 from app.config.push_notification_manager import fcm_service
-from app.config.utils import parse_iso_datetime, truncate_two_decimals_decimal_rounded
+from app.config.utils import parse_iso_datetime, stripe_request_options, truncate_two_decimals_decimal_rounded
 from app.exceptions import OrderFulfilmentFailedException
 from app.models.user import OrderStatusEnum, UserOrderType, UsersCopyModel, UserOrderModel, UserProfileBundleModel, \
     UserProfileModel
@@ -32,6 +32,8 @@ from app.services.promotion_service import PromotionService
 from app.services.sync_service import SyncService
 from app.services.task_executor import TaskExecutor
 from app.services.user_wallet_service import UserWalletService
+from app.tenancy import (TenantNotFoundError, is_env_mode, resolve_tenant_for_callback, tenant_guid_from_metadata,
+                         tenant_resource, tenant_scope)
 
 
 @dataclass
@@ -125,6 +127,8 @@ class CallbackService:
     async def handle_payment_webhook(self, request: Request):
         payload = await request.body()
         sig_header = request.headers.get("stripe-signature")
+        if not is_env_mode():
+            return self.__handle_tenant_payment_webhook(payload, sig_header)
         try:
             event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
         except ValueError:
@@ -138,6 +142,60 @@ class CallbackService:
             return self.__handle_payment_webhook_data(event=event)
 
         self.__task_executor.add_task(task)
+
+        return ResponseHelper.success_response()
+
+    def __handle_tenant_payment_webhook(self, payload: bytes, sig_header: Optional[str]):
+        """Multi-tenant mode: each tenant has its own Stripe account and webhook signing secret.
+
+        1. Read the tenant GUID from the event object's metadata (put there by with_tenant_metadata when the
+           PaymentIntent / Checkout Session was created). Nothing else of the unverified payload is used.
+        2. Resolve the tenant, then verify the signature with THAT tenant's STRIPE_WEBHOOK_SECRET. A payload
+           naming another tenant than the account that signed it fails here.
+        3. Handle the verified event inside tenant_scope (database, Stripe key, refunds of that tenant).
+        An event type that is not handled and names no tenant is acknowledged without being processed.
+        """
+        try:
+            unverified = json.loads(payload)
+        except ValueError:
+            logger.error("Invalid Stripe webhook payload.")
+            raise HTTPException(status_code=400, detail="Invalid payload")
+        data = unverified.get("data") if isinstance(unverified, dict) else None
+        event_object = data.get("object") if isinstance(data, dict) else None
+        metadata = event_object.get("metadata") if isinstance(event_object, dict) else None
+        tenant_guid = tenant_guid_from_metadata(metadata if isinstance(metadata, dict) else None)
+        if not tenant_guid:
+            event_type = unverified.get("type") if isinstance(unverified, dict) else None
+            if event_type not in [PaymentIntentEvents.SUCCEEDED, PaymentIntentEvents.FAILED]:
+                logger.info(f"Ignoring payment webhook {event_type}: no tenant in its metadata")
+                return ResponseHelper.success_response()
+            logger.error(f"Stripe webhook {event_type} has no tenant_guid in its metadata")
+            raise HTTPException(status_code=400, detail="Unknown tenant")
+        try:
+            tenant = resolve_tenant_for_callback(tenant_guid=tenant_guid)
+        except TenantNotFoundError:
+            logger.error(f"Stripe webhook for unknown tenant {tenant_guid}")
+            raise HTTPException(status_code=400, detail="Unknown tenant")
+
+        with tenant_scope(tenant):
+            try:
+                event = stripe.Webhook.construct_event(payload, sig_header, get_secret("STRIPE_WEBHOOK_SECRET"),
+                                                       **stripe_request_options())
+            except MissingSecretError as e:
+                logger.error(f"Stripe webhook for tenant {tenant.guid} cannot be verified: {e}")
+                raise HTTPException(status_code=500, detail="Webhook not configured")
+            except ValueError:
+                logger.error("Invalid Stripe webhook payload.")
+                raise HTTPException(status_code=400, detail="Invalid payload")
+            except stripe.error.SignatureVerificationError:
+                logger.error(f"Stripe webhook signature verification failed (tenant {tenant.guid}).")
+                raise HTTPException(status_code=400, detail="Invalid signature")
+
+            def task():
+                with tenant_scope(tenant):
+                    return self.__handle_payment_webhook_data(event=event)
+
+            self.__task_executor.add_task(task)
 
         return ResponseHelper.success_response()
 
@@ -330,6 +388,7 @@ class CallbackService:
                     calculation=tax_calculation,
                     reference=payment_intent_id,
                     expand=["line_items"],
+                    **stripe_request_options()
                 )
                 tax_transaction_id = getattr(tax_transaction, "id", None)  # reversed if the order is refunded
             except Exception as e:
@@ -388,6 +447,9 @@ class CallbackService:
         return False
 
     def __refunds(self) -> OrderRefundService:
+        if not is_env_mode():
+            # This service is shared by every tenant: the refund service (its repos) is the current tenant's.
+            return tenant_resource("order_refund_service", lambda tenant: OrderRefundService())
         if self.__order_refund_service is None:
             self.__order_refund_service = OrderRefundService()
         return self.__order_refund_service
@@ -458,7 +520,7 @@ class CallbackService:
                         f"top-up of {amount} for user {user_id} would exceed the daily top-up limit, refunding "
                         f"payment intent {order.payment_intent_code}")
                     try:
-                        stripe.Refund.create(payment_intent=order.payment_intent_code)
+                        stripe.Refund.create(payment_intent=order.payment_intent_code, **stripe_request_options())
                     except Exception as refund_error:
                         logger.error(f"failed to refund payment intent {order.payment_intent_code} for order "
                                      f"{order_id}, manual refund required: {str(refund_error)}")

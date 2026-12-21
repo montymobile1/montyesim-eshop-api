@@ -87,6 +87,13 @@ class TaskExecutor:
 
     def add_task(self, task: Callable[..., Any]) -> bool:
         """Add a task to the execution queue"""
+        # The task runs for the tenant current when it is ADDED (the worker threads do not inherit it).
+        # Single-tenant mode: that is the env tenant, so the task behaves exactly as before.
+        # Late import: this module is imported by many services and must stay free of import cycles.
+        if callable(task):
+            from app.tenancy import bind_current_tenant
+            task = bind_current_tenant(task)
+
         # Start worker if not already running
         self._start_worker()
 

@@ -14,9 +14,9 @@ from app.config.config import esim_hub_service_instance, generate_otp, dcb_servi
     link_aja_service_instance
 from app.config.constants import ErrorMessages, PaymentStatusEnum, UserWalletTransactionSource
 from app.config.db import DatabaseTables, PaymentTypeEnum, ConfigKeysEnum
-from app.config.helper import get_config
+from app.config.helper import get_config, get_env_or_tenant_setting
 from app.config.utils import create_payment_intent, create_payment_ephemeral, stripe_get_payment_details, \
-    truncate_two_decimals_decimal
+    stripe_request_options, truncate_two_decimals_decimal
 from app.exceptions import BadRequestException, CustomException, OrderFulfilmentFailedException, \
     OrderNotFulfilledException
 from app.models.user import UserModel, UserOrderType, OrderStatusEnum, UserOrderModel, UsersCopyModel, UserWalletModel, \
@@ -615,7 +615,7 @@ class UserBundleService:
             self.__user_order_repo.update(order_id, {"order_status": OrderStatusEnum.CANCELED,
                                                      "payment_status": OrderStatusEnum.CANCELED})
             self.__promotion_service.cancel_promotion_usage(order_id=order_id)
-            stripe.PaymentIntent.cancel(order.payment_intent_code)
+            stripe.PaymentIntent.cancel(order.payment_intent_code, **stripe_request_options())
         except Exception as e:
             logger.error(f"Error while cancelling order {order_id}: {e}")
         return ResponseHelper.success_response()
@@ -923,7 +923,7 @@ class UserBundleService:
         self.__user_order_repo.update_by({"id": order.id}, data=order.model_dump(exclude={"id"}))
         tax_excl = float(getattr(tax, "tax_amount_exclusive", 0) / 100)
         ephemeral = create_payment_ephemeral(payment_intent.customer)
-        response = PaymentIntentResponse(publishable_key=os.getenv("STRIPE_PUBLIC_KEY"),
+        response = PaymentIntentResponse(publishable_key=get_env_or_tenant_setting("STRIPE_PUBLIC_KEY"),
                                          merchant_identifier=os.getenv("MERCHANT_ID"),
                                          payment_intent_client_secret=payment_intent.client_secret,
                                          customer_id=payment_intent.customer,

@@ -50,6 +50,14 @@ return it only later. After the pending pass, each run therefore re-asks for
 recent successful LinkAja orders that still have no stored code (within
 `LINKAJA_RECONCILE_MAX_AGE_SECONDS`) and records it. That pass only ever writes
 the code: it never provisions and never changes payment state.
+
+## Multi-tenant mode
+
+One job serves every tenant (`MultiTenantLinkAjaReconciliation`): each run
+loops over the live tenants and, for each one with LINKAJA_ENABLED, runs the
+same pending pass and backfill inside `tenant_scope(tenant)` (its database,
+its LinkAja credentials). One tenant's failure is logged and the others still
+run. The LINKAJA_RECONCILE_* tuning values stay process-wide (environment).
 """
 
 import asyncio
@@ -72,6 +80,7 @@ from app.models.user import UserOrderModel
 from app.repo import UserOrderRepo
 from app.services.integration.link_aja import LinkAjaService, is_link_aja_enabled, read_order_data
 from app.services.link_aja_callback_service import LinkAjaCallbackService
+from app.tenancy import get_tenant_provider, is_env_mode, tenant_resource, tenant_scope
 
 DEFAULT_INTERVAL_SECONDS = 120
 DEFAULT_MIN_AGE_SECONDS = 60
@@ -282,6 +291,36 @@ class LinkAjaReconciliationService:
             logger.error(f"[LinkAja] reconciliation run failed: {exc}")
 
 
+class MultiTenantLinkAjaReconciliation:
+    """Multi-tenant mode: one scheduled job, run for every live tenant in turn."""
+
+    def __init__(self, leader_lock: Optional[HostLeaderLock] = None,
+                 service_for_tenant: Optional[Callable[[], LinkAjaReconciliationService]] = None):
+        self.__leader_lock = leader_lock or HostLeaderLock()
+        # Called inside tenant_scope: the services, repos and LinkAja config are that tenant's.
+        self.__service_for_tenant = service_for_tenant or (lambda: tenant_resource(
+            "link_aja_reconciliation", lambda tenant: LinkAjaReconciliationService()))
+
+    def run(self) -> None:
+        """Scheduler entry point. Does nothing unless this worker holds the host lock."""
+        if not self.__leader_lock.acquire():
+            return
+        try:
+            tenants = get_tenant_provider().list_live()
+        except Exception as exc:
+            logger.error(f"[LinkAja] reconciliation: cannot list tenants: {type(exc).__name__}: {exc}")
+            return
+        for tenant in tenants:
+            try:
+                with tenant_scope(tenant):
+                    if not is_link_aja_enabled():
+                        continue
+                    asyncio.run(self.__service_for_tenant().run_once())
+            except Exception as exc:  # one tenant's failure must not stop the others
+                logger.error(f"[LinkAja] reconciliation run failed for tenant {tenant.guid}: "
+                             f"{type(exc).__name__}: {exc}")
+
+
 def start_link_aja_reconciliation() -> Optional[BackgroundScheduler]:
     """Start the job when LinkAja is enabled; return None (and do nothing) otherwise."""
     if not is_link_aja_enabled():
@@ -289,7 +328,10 @@ def start_link_aja_reconciliation() -> Optional[BackgroundScheduler]:
     if not is_reconciliation_enabled():
         logger.info("[LinkAja] reconciliation job not started: LINKAJA_RECONCILE_ENABLED is false")
         return None
-    service = LinkAjaReconciliationService()
+    if is_env_mode():
+        service = LinkAjaReconciliationService()
+    else:
+        service = MultiTenantLinkAjaReconciliation()
     scheduler = BackgroundScheduler()
     scheduler.add_job(
         service.run,

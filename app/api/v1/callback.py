@@ -1,8 +1,10 @@
+from contextlib import nullcontext
 from typing import Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.params import Query
 from loguru import logger
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, RedirectResponse
 
 from app.schemas.response import ResponseHelper
@@ -10,6 +12,8 @@ from app.services.callback_service import CallbackService
 from app.services.integration.link_aja import (LinkAjaConfig, frontend_return_url, frontend_top_up_return_url,
                                                is_link_aja_enabled, valid_order_id)
 from app.services.link_aja_callback_service import LinkAjaCallbackService
+from app.tenancy import TenantConfig, TenantNotFoundError, TenantStatus, is_env_mode, resolve_tenant_for_callback
+from app.tenancy.context import tenant_scope
 
 router = APIRouter()
 
@@ -115,27 +119,88 @@ async def payment_webhook(request: Request):
     await service.handle_payment_webhook_fake(request)
 
 
+# ---------- MM Hub callbacks ----------
+# Single-tenant mode (TENANT_PROVIDER=env): hub_tenant() returns None without reading anything and the routes run
+# exactly as before.
+# Multi-tenant mode: these routes are called without a tenant header (see app/tenancy/middleware.py). The tenant
+# is found from the reseller ID MM Hub sends, read in this order:
+#   1. the JSON body: "resellerId" (exchange_rate sends it) or "reseller_id" (bundle/sync-one sends it);
+#   2. the query string: ?resellerId=... or ?reseller_id=... (for bundle/sync-all, bundle/sync-one-by-id and
+#      plan_status_callback, whose payload has no reseller ID today).
+# The service call then runs inside tenant_scope(tenant), so the database, secrets (RESELLER_ID) and queued
+# tasks are those of that tenant. Missing reseller ID -> 400 tenant_reseller_id_required; no tenant for it
+# (or a draft / archived tenant) -> 400 tenant_reseller_id_unknown.
+
+#: Names under which the reseller ID is accepted, in the body and in the query string.
+HUB_RESELLER_ID_FIELDS = ("resellerId", "reseller_id")
+TENANT_RESELLER_ID_REQUIRED = "tenant_reseller_id_required"
+TENANT_RESELLER_ID_UNKNOWN = "tenant_reseller_id_unknown"
+
+
+async def _hub_reseller_id(request: Request) -> Optional[str]:
+    try:
+        body = await request.json()  # cached by Starlette: the service reads the same parsed body again
+    except Exception:
+        body = None
+    sources = (body if isinstance(body, dict) else {}, request.query_params)
+    for source in sources:
+        for field in HUB_RESELLER_ID_FIELDS:
+            value = source.get(field)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+    return None
+
+
+async def hub_tenant(request: Request) -> Optional[TenantConfig]:
+    """The tenant of an MM Hub callback (multi-tenant mode), or None in single-tenant mode."""
+    if is_env_mode():
+        return None
+    reseller_id = await _hub_reseller_id(request)
+    if not reseller_id:
+        logger.warning(f"MM Hub callback {request.url.path} without a reseller ID")
+        raise HTTPException(status_code=400, detail=TENANT_RESELLER_ID_REQUIRED)
+    try:
+        # The provider may reach a remote source on a cache miss: keep it off the event loop.
+        tenant = await run_in_threadpool(lambda: resolve_tenant_for_callback(reseller_id=reseller_id))
+    except TenantNotFoundError:
+        tenant = None
+    if tenant is None or tenant.status in (TenantStatus.DRAFT, TenantStatus.ARCHIVED):
+        logger.warning(f"MM Hub callback {request.url.path} for reseller {reseller_id}: no active tenant")
+        raise HTTPException(status_code=400, detail=TENANT_RESELLER_ID_UNKNOWN)
+    return tenant
+
+
+def _scope(tenant: Optional[TenantConfig]):
+    return tenant_scope(tenant) if tenant is not None else nullcontext()
+
+
 @router.post("/plan_status_callback")
-async def consumption_limit(request: Request):
-    await service.handle_plan_event_callback(callback_request=request)
+async def consumption_limit(request: Request, tenant: Optional[TenantConfig] = Depends(hub_tenant)):
+    with _scope(tenant):
+        await service.handle_plan_event_callback(callback_request=request)
     return ResponseHelper.success_response()
 
 
 @router.post("/bundle/sync-all")
-def bundle_sync_all(request: Request, page_index=Query(default=1, description="Page Index")):
-    return service.handle_sync_all_bundles(page_index=page_index)
+def bundle_sync_all(request: Request, page_index=Query(default=1, description="Page Index"),
+                    tenant: Optional[TenantConfig] = Depends(hub_tenant)):
+    with _scope(tenant):
+        return service.handle_sync_all_bundles(page_index=page_index)
 
 
 @router.post("/bundle/sync-one")
-async def bundle_sync_all(request: Request):
-    return await service.handle_sync_one_bundle(request=request)
+async def bundle_sync_all(request: Request, tenant: Optional[TenantConfig] = Depends(hub_tenant)):
+    with _scope(tenant):
+        return await service.handle_sync_one_bundle(request=request)
 
 
 @router.post("/bundle/sync-one-by-id/{id}")
-def bundle_sync_all(request: Request, id: str):
-    return service.handle_sync_one_bundle_by_id(request=request, id=id)
+def bundle_sync_all(request: Request, id: str, tenant: Optional[TenantConfig] = Depends(hub_tenant)):
+    with _scope(tenant):
+        return service.handle_sync_one_bundle_by_id(request=request, id=id)
 
 
 @router.post("/currency/exchange_rate")
-async def currency_exchange_rate(request: Request):
-    return await service.handle_exchange_rate_update(request=request)
+async def currency_exchange_rate(request: Request, tenant: Optional[TenantConfig] = Depends(hub_tenant)):
+    with _scope(tenant):
+        return await service.handle_exchange_rate_update(request=request)

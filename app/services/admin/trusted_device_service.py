@@ -35,6 +35,7 @@ from app.schemas.admin.trusted_devices import AdminDeviceInfo, AdminDeviceRow
 from app.services.admin import admin_mailer
 from app.services.admin.admin_mailer import smtp_configured
 from app.services.admin.device_hash import device_label, display_info
+from app.tenancy import bind_current_tenant
 
 TRUST_DAYS = 30
 MAX_TRUSTED = 5
@@ -81,7 +82,8 @@ _brand = admin_mailer.brand
 
 
 def _in_thread(job: Callable[[], None]) -> None:
-    threading.Thread(target=job, daemon=True, name="admin-device-email").start()
+    # The thread runs for the tenant of the request that sent the email (env tenant in single-tenant mode).
+    threading.Thread(target=bind_current_tenant(job), daemon=True, name="admin-device-email").start()
 
 
 # ---------- helpers ----------

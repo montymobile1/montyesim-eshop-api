@@ -8,16 +8,65 @@ from firebase_admin import messaging, credentials
 from firebase_admin.exceptions import InvalidArgumentError
 from loguru import logger
 
+from app.config.helper import _env_mode
 from app.config.notification_types import NotificationContent
 from app.models.notification import NotificationModel
 from app.repo.device_repo import DeviceRepo
 from app.repo.notification_repo import NotificationRepo
+
+# Multi-tenant mode: each tenant has its own Firebase project. Its service-account JSON is the tenant secret
+# FCM_BASE_64 (base64, same format as the env variable today), decoded in memory (never written to a file) into a
+# named firebase app (name = tenant GUID). Single-tenant (env) mode: the default app, exactly as before.
+FCM_SECRET_KEY = "FCM_BASE_64"
+TENANT_FIREBASE_RESOURCE = "firebase_app"
+
+
+def _new_tenant_firebase_app(tenant) -> firebase_admin.App:
+    """The tenant's named firebase app, built from its FCM_BASE_64 secret in memory. An app left under the same
+    name (built for an older settings version, or before reset_tenant_resources) is deleted and replaced.
+    Errors name the key and tenant, never a value."""
+    raw = tenant.secret(FCM_SECRET_KEY)  # MissingSecretError naming the key and tenant
+    try:
+        service_account = json.loads(base64.b64decode(raw))
+    except Exception:
+        raise ValueError(f"{FCM_SECRET_KEY} of tenant {tenant.guid} is not base64-encoded JSON") from None
+    cred = credentials.Certificate(service_account)
+    name = tenant.guid
+    try:
+        old_app = firebase_admin.get_app(name)
+    except ValueError:
+        old_app = None
+    if old_app is not None:
+        firebase_admin.delete_app(old_app)
+    app = firebase_admin.initialize_app(cred, name=name)
+    logger.info(f"Firebase app initialized for tenant {tenant.guid}.")
+    return app
+
+
+def tenant_firebase_app() -> Optional[firebase_admin.App]:
+    """The firebase app messaging calls must use: None (= the default app) in single-tenant mode, the current
+    tenant's named app in multi-tenant mode (NoTenantError when no tenant is set)."""
+    if _env_mode():
+        return None
+    from app.tenancy import tenant_resource
+    return tenant_resource(TENANT_FIREBASE_RESOURCE, _new_tenant_firebase_app)
+
+
+def _app_kwargs() -> dict:
+    """Keyword arguments for firebase messaging calls: none in single-tenant mode (the default app, calls exactly
+    as before), app=<the tenant's app> in multi-tenant mode."""
+    app = tenant_firebase_app()
+    return {} if app is None else {"app": app}
 
 
 def initialize_firebase():
     """
     Initialize Firebase Admin SDK with credentials
     """
+    if not _env_mode():
+        # Multi-tenant mode: no default app and no shared credentials file; each tenant's app is built on first use
+        # (tenant_firebase_app).
+        return
     try:
         fcm_base_64 = os.getenv("FCM_BASE_64")
         if fcm_base_64:
@@ -54,10 +103,34 @@ class FCMService:
 
     def __init__(self):
         if not hasattr(self, '_initialized') or not self._initialized:
+            if not _env_mode():
+                # Multi-tenant mode: no tenant at import time; the repos and the firebase app are the current
+                # tenant's, resolved on each call.
+                self._initialized = True
+                self.__notification_repo = None
+                self.__device_repo = None
+                return
             initialize_firebase()
             self._initialized = True
             self.__notification_repo = NotificationRepo()
             self.__device_repo = DeviceRepo()
+
+    def _devices(self) -> DeviceRepo:
+        """Single-tenant mode: the repo built once (as before). Multi-tenant mode: a repo on the current tenant's
+        database, never one built for another tenant."""
+        if not _env_mode():
+            return DeviceRepo()
+        if self.__device_repo is None:
+            self.__device_repo = DeviceRepo()
+        return self.__device_repo
+
+    def _notifications(self) -> NotificationRepo:
+        """Like _devices, for the notification repo."""
+        if not _env_mode():
+            return NotificationRepo()
+        if self.__notification_repo is None:
+            self.__notification_repo = NotificationRepo()
+        return self.__notification_repo
 
     def get_user_fcm_tokens(self, user_id: str) -> List[str]:
         """
@@ -65,7 +138,7 @@ class FCMService:
         :param user_id: User ID.
         :return: List of FCM tokens.
         """
-        devices = self.__device_repo.list(where={"user_id": user_id, "is_logged_in": True})
+        devices = self._devices().list(where={"user_id": user_id, "is_logged_in": True})
         return [device.fcm_token for device in devices if device.fcm_token is not None]
 
     def get_device_fcm_token(self, device_id: str) -> List[str]:
@@ -74,11 +147,11 @@ class FCMService:
         :param device_id: Device Id
         :return: List of FCM tokens.
         """
-        devices = self.__device_repo.list(where={"device_id": device_id})
+        devices = self._devices().list(where={"device_id": device_id})
         return [device.fcm_token for device in devices if device.fcm_token is not None]
 
     def get_device_user_id(self, device_id: str) -> str:
-        devices = self.__device_repo.list(where={"device_id": device_id, "is_logged_in": True})
+        devices = self._devices().list(where={"device_id": device_id, "is_logged_in": True})
         if len(devices) > 0:
             return devices[0].user_id
         return ""
@@ -100,7 +173,7 @@ class FCMService:
             "data": json.dumps(notification.data),
             "image_url": ""
         }).model_dump(exclude={"id", "created_at", "updated_at"})
-        self.__notification_repo.create(notification_data)
+        self._notifications().create(notification_data)
 
         return self.send_notification_to_user(user_id, notification.title, notification.message, None,
                                               notification.data)
@@ -124,7 +197,7 @@ class FCMService:
             "data": json.dumps(notification.data),
             "image_url": ""
         }).model_dump(exclude={"id", "created_at", "updated_at"})
-        self.__notification_repo.create(notification_data)
+        self._notifications().create(notification_data)
 
         return self.send_notification_to_device(device_id, notification.title, notification.message, None,
                                                 notification.data)
@@ -246,7 +319,7 @@ class FCMService:
             if is_silent:
                 message.notification = None
 
-            batch_response = messaging.send_each_for_multicast(message)
+            batch_response = messaging.send_each_for_multicast(message, **_app_kwargs())
             logger.info(f"Multicast sent. Success: {batch_response.success_count}/{len(tokens)}")
             return batch_response
         except Exception as e:
@@ -278,7 +351,7 @@ class FCMService:
                 topic=topic,
             )
 
-            response = messaging.send(message)
+            response = messaging.send(message, **_app_kwargs())
             logger.info(f"Topic notification sent successfully: {response}")
             return response
         except Exception as e:
@@ -294,7 +367,7 @@ class FCMService:
         """
         try:
             tokens_list = [tokens] if isinstance(tokens, str) else tokens
-            response = messaging.subscribe_to_topic(tokens_list, topic)
+            response = messaging.subscribe_to_topic(tokens_list, topic, **_app_kwargs())
             logger.info(f"Topic subscription successful. Success: {response.success_count}/{len(tokens_list)}")
             return response
         except Exception as e:
@@ -310,7 +383,7 @@ class FCMService:
         """
         try:
             tokens_list = [tokens] if isinstance(tokens, str) else tokens
-            response = messaging.unsubscribe_from_topic(tokens_list, topic)
+            response = messaging.unsubscribe_from_topic(tokens_list, topic, **_app_kwargs())
             logger.info(f"Topic unsubscription successful. Success: {response.success_count}/{len(tokens_list)}")
             return response
         except Exception as e:
@@ -329,7 +402,7 @@ class FCMService:
                 data={'validate': 'true'},
                 token=token
             )
-            messaging.send(message)
+            messaging.send(message, **_app_kwargs())
             return True
         except InvalidArgumentError as e:
             logger.warning(f"Invalid token format: {token}")

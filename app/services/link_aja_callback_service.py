@@ -53,6 +53,7 @@ exactly `{"responseCode":"2005600","responseMessage":"Successful",
 """
 
 import asyncio
+import json
 import threading
 from datetime import datetime
 from decimal import Decimal
@@ -61,6 +62,7 @@ from typing import Callable, Optional, Tuple
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from loguru import logger
+from starlette.concurrency import run_in_threadpool
 
 from app.config.constants import ErrorMessages
 from app.config.db import OrderStatusEnum, PaymentTypeEnum, UserOrderType
@@ -87,9 +89,12 @@ from app.services.integration.link_aja import (
     is_provisioning_status,
     read_order_data,
     read_top_up_iccid,
+    tenant_guid_from_query,
     with_approval_code,
 )
 from app.services.task_executor import TaskExecutor
+from app.tenancy import (TenantConfig, TenantNotFoundError, bind_current_tenant, get_tenant_provider, is_env_mode,
+                         resolve_tenant_for_callback, tenant_resource, tenant_scope)
 
 
 def notify_success_body(approval_code: str) -> dict:
@@ -111,6 +116,51 @@ def notify_error_response(exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=status, content={"responseCode": code, "responseMessage": message})
 
 
+def notify_tenant(query_string: str, raw_body: bytes) -> Optional[TenantConfig]:
+    """Multi-tenant mode: the tenant an inbound notify belongs to, or None.
+
+    Nothing found here is trusted: it only selects which tenant's LinkAja public
+    key must then verify the signature (a notify pointing at another tenant
+    fails verification).
+
+    1. `tenant_guid` in the query string: added to urlParams[0].url at payment
+       creation (with_tenant_guid). LinkAja calls that URL as given.
+    2. Otherwise `merchantId` of the body (mandatory in the notify, spec 4.3):
+       the single live tenant whose LINKAJA_MERCHANT_ID matches. Covers a notify
+       sent to the fixed /bi/applink/v1.0/debit/notify path without our query.
+    """
+    tenant_guid = tenant_guid_from_query(query_string)
+    if tenant_guid:
+        try:
+            return resolve_tenant_for_callback(tenant_guid=tenant_guid)
+        except TenantNotFoundError:
+            logger.warning(f"[LinkAja] notify for unknown tenant {tenant_guid}")
+            return None
+    try:
+        payload = json.loads(raw_body or b"{}")
+    except ValueError:
+        return None
+    merchant_id = payload.get("merchantId") if isinstance(payload, dict) else None
+    if not isinstance(merchant_id, str) or not merchant_id.strip():
+        logger.warning("[LinkAja] notify without tenant_guid or merchantId")
+        return None
+    merchant_id = merchant_id.strip()
+    matches = [t for t in get_tenant_provider().list_live()
+               if (t.setting("LINKAJA_MERCHANT_ID") or "").strip() == merchant_id]
+    if len(matches) != 1:
+        logger.warning(f"[LinkAja] notify for merchantId {merchant_id}: {len(matches)} matching tenant(s)")
+        return None
+    return matches[0]
+
+
+def tenant_callback_service() -> "LinkAjaCallbackService":
+    """Multi-tenant mode: the current tenant's callback service, built inside its scope once per tenant
+    (its repos and services are that tenant's). NoTenantError when no tenant is set."""
+    return tenant_resource("link_aja_callback_service", lambda tenant: LinkAjaCallbackService(
+        link_aja_service=LinkAjaService(), user_order_repo=UserOrderRepo(), bundle_service=BundleService(),
+        task_executor=TaskExecutor()))
+
+
 class LinkAjaCallbackService:
     """Turns an authenticated LinkAja notify into (at most one) provisioning."""
 
@@ -119,6 +169,14 @@ class LinkAjaCallbackService:
                  bundle_service: BundleService = None,
                  task_executor: Optional[TaskExecutor] = None,
                  order_refund_service: Optional[OrderRefundService] = None):
+        # Multi-tenant mode: an instance built without dependencies (the routes' singleton, created outside any
+        # tenant) holds none of its own; its entry points (handle_callback, settle_on_return, top_up_return,
+        # settle_by_inquiry) run on the current tenant's instance (tenant_callback_service).
+        self.__shared = (not is_env_mode() and link_aja_service is None and user_order_repo is None
+                         and bundle_service is None and task_executor is None and order_refund_service is None)
+        if self.__shared:
+            self.__order_refund_service = None
+            return
         # Lazily defaulted so constructing this never requires LinkAja config.
         self.__link_aja_service = link_aja_service or LinkAjaService()
         self.__user_order_repo = user_order_repo or UserOrderRepo()
@@ -135,7 +193,23 @@ class LinkAjaCallbackService:
 
         Verification comes first and is not optional - see the module docstring.
         Every outcome is rendered in LinkAja's response format.
+
+        Multi-tenant mode: the tenant is found first (notify_tenant), and the
+        notify is verified and handled inside tenant_scope, so it is checked
+        with that tenant's LinkAja public key and touches only its orders.
         """
+        if is_env_mode():
+            return await self.__handle_callback(request)
+        raw_body = await request.body()  # cached by Starlette: read again below
+        tenant = await run_in_threadpool(notify_tenant, request.url.query or "", raw_body)
+        if tenant is None:
+            return notify_error_response(LinkAjaCallbackVerificationException(
+                details="LinkAja notify names no known tenant"))
+        with tenant_scope(tenant):
+            target = await run_in_threadpool(tenant_callback_service) if self.__shared else self
+            return await target.__handle_callback(request)
+
+    async def __handle_callback(self, request: Request) -> JSONResponse:
         raw_body = await request.body()
         headers = dict(request.headers)
         path = request.url.path
@@ -304,6 +378,13 @@ class LinkAjaCallbackService:
 
         Returns True when this call claimed the order and scheduled provisioning.
         """
+        if self.__shared:
+            try:
+                target = tenant_callback_service()
+            except Exception as exc:  # e.g. no tenant set: nothing to settle, the caller still redirects
+                logger.warning(f"[LinkAja] return inquiry for order {order_id} skipped ({type(exc).__name__})")
+                return False
+            return await target.settle_on_return(order_id)
         config = self.__link_aja_service.config
         if not config.enabled or not config.return_inquiry_enabled:
             return False
@@ -325,6 +406,8 @@ class LinkAjaCallbackService:
         May raise if the order cannot be read: the caller falls back to the
         default return page.
         """
+        if self.__shared:
+            return tenant_callback_service().top_up_return(order_id)
         order = self.__user_order_repo.get_by_id(order_id)
         if (not order or order.payment_type != PaymentTypeEnum.LINK_AJA
                 or order.order_type != UserOrderType.BUNDLE_TOP_UP):
@@ -338,6 +421,13 @@ class LinkAjaCallbackService:
         reconciliation job's atomic claim + async provisioning). Any other answer, a timeout or
         an error leaves the order as it is. Never raises. True when this call claimed the order.
         """
+        if self.__shared:
+            try:
+                target = tenant_callback_service()
+            except Exception as exc:
+                logger.warning(f"[LinkAja] {source} for order {order.id} skipped ({type(exc).__name__})")
+                return False
+            return await target.settle_by_inquiry(order, timeout=timeout, source=source)
         order_id = order.id
         if (order.payment_type != PaymentTypeEnum.LINK_AJA or order.payment_status != OrderStatusEnum.PENDING
                 or read_order_data(order.bundle_data) is None):
@@ -554,13 +644,17 @@ class LinkAjaCallbackService:
             self.__run_detached(task)
 
     def __refunds(self) -> OrderRefundService:
+        if self.__order_refund_service is None and not is_env_mode():
+            # This service may be shared by every tenant: the refund service (its repos) is the current tenant's.
+            return tenant_resource("order_refund_service", lambda tenant: OrderRefundService())
         if self.__order_refund_service is None:
             self.__order_refund_service = OrderRefundService()
         return self.__order_refund_service
 
     @staticmethod
     def __run_detached(task: Callable[[], object]) -> None:
-        threading.Thread(target=task, name="linkaja-provision", daemon=True).start()
+        # A new thread does not inherit the tenant: run the task for the tenant current now.
+        threading.Thread(target=bind_current_tenant(task), name="linkaja-provision", daemon=True).start()
 
     async def provision(self, order: UserOrderModel):
         """Route to the existing provisioning layer. No eSIM logic lives here.

@@ -4,6 +4,7 @@ import httpx
 from loguru import logger
 
 from app.config.constants import ErrorMessages
+from app.config.helper import _env_mode
 from app.exceptions import DCBException
 from app.services.integration.dcb_service import DCBService
 
@@ -11,10 +12,19 @@ from app.services.integration.dcb_service import DCBService
 class MontyDCBService(DCBService):
     def __init__(self, base_url: str):
         super().__init__(send_otp_url=base_url, charge_url="", verify_otp_url="", api_key="")
-        self.__username = os.getenv("DCB_USERNAME", "")
-        self.__password = os.getenv("DCB_PASSWORD", "")
-        self.__sender_id = os.getenv("DCB_SENDER_ID", "")
-        self.__data_coding = os.getenv("DCB_DATA_CODING", "0")
+        if _env_mode():
+            self.__username = os.getenv("DCB_USERNAME", "")
+            self.__password = os.getenv("DCB_PASSWORD", "")
+            self.__sender_id = os.getenv("DCB_SENDER_ID", "")
+            self.__data_coding = os.getenv("DCB_DATA_CODING", "0")
+        else:
+            # Multi-tenant mode: the current tenant's SMS account (secrets) and sender settings.
+            from app.tenancy import current_tenant
+            tenant = current_tenant()
+            self.__username = tenant.optional_secret("DCB_USERNAME") or ""
+            self.__password = tenant.optional_secret("DCB_PASSWORD") or ""
+            self.__sender_id = tenant.setting("DCB_SENDER_ID", "")
+            self.__data_coding = tenant.setting("DCB_DATA_CODING", "0")
 
     async def send_otp(self, msisdn: str, otp: str, locale: str = "en") -> bool:
         url = self.get_send_otp_url()

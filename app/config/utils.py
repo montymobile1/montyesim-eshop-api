@@ -10,12 +10,48 @@ from stripe import PaymentIntent, Charge
 from app.config.config import STRIPE_SECRET_KEY
 from app.config.constants import ErrorMessages
 from app.config.db import ConfigKeysEnum
-from app.config.helper import get_config
+from app.config.helper import get_config, get_env_or_tenant_setting, get_secret
 from app.exceptions import CustomException
 from app.models.user import UserOrderModel
 from app.schemas.bundle import PaymentDetailsDTO
+from app.tenancy import is_env_mode, tenant_payment_metadata
 
-stripe.api_key = STRIPE_SECRET_KEY
+if is_env_mode():
+    stripe.api_key = STRIPE_SECRET_KEY
+else:
+    # Multi-tenant mode: no global key. Every Stripe call passes the current tenant's key
+    # (stripe_request_options), so a call that forgets it fails with stripe.error.AuthenticationError
+    # instead of charging or refunding on another client's Stripe account.
+    stripe.api_key = None
+
+
+def stripe_request_options() -> dict:
+    """Extra keyword arguments for every Stripe call.
+
+    Single-tenant mode: none, the call uses the global key exactly as before (same request).
+    Multi-tenant mode: the current tenant's STRIPE_SECRET_KEY as a per-request api_key (thread-safe, the
+    global key is never changed). MissingSecretError when the tenant has none: never another tenant's key.
+    """
+    if is_env_mode():
+        return {}
+    return {"api_key": get_secret("STRIPE_SECRET_KEY")}
+
+
+def with_tenant_metadata(metadata: dict) -> dict:
+    """Metadata of a PaymentIntent / Checkout Session.
+
+    Single-tenant mode: `metadata` itself, so Stripe receives exactly what it received before.
+    Multi-tenant mode: a copy with the tenant GUID (tenant_payment_metadata), read back by the webhook to
+    find the tenant and its signing secret.
+    """
+    if is_env_mode():
+        return metadata
+    return {**(metadata or {}), **tenant_payment_metadata()}
+
+
+def is_stripe_automatic_tax_enabled() -> bool:
+    """STRIPE_AUTOMATIC_TAX: the environment in single-tenant mode (as before), the tenant's setting otherwise."""
+    return get_env_or_tenant_setting("STRIPE_AUTOMATIC_TAX", "false").lower() in ("true", "1", "yes")
 
 
 def create_payment_intent(user_bundle_order: UserOrderModel, user_email: str,
@@ -24,9 +60,9 @@ def create_payment_intent(user_bundle_order: UserOrderModel, user_email: str,
     PaymentIntent, stripe.tax.Calculation | None]:
     tax = None
     try:
-        customers = stripe.Customer.list(email=user_email)
+        customers = stripe.Customer.list(email=user_email, **stripe_request_options())
         if not customers:
-            customer = stripe.Customer.create(email=user_email)
+            customer = stripe.Customer.create(email=user_email, **stripe_request_options())
         else:
             customer = customers.get("data")[0]
         order_amount = user_bundle_order.modified_amount if user_bundle_order.modified_amount else user_bundle_order.amount
@@ -35,7 +71,7 @@ def create_payment_intent(user_bundle_order: UserOrderModel, user_email: str,
         order_amount_cents = Decimal(str(order_amount))
         # compute target currency smallest unit (cents) and round to whole cents
         order_amount = int((order_amount_cents * rate_dec).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
-        if os.getenv("STRIPE_AUTOMATIC_TAX", "false").lower() in ("true", "1", "yes"):
+        if is_stripe_automatic_tax_enabled():
             logger.info(f"Automatic tax calculation enabled, calculating tax for amount {order_amount}")
             tax = calculate_tax(currency=currency, amount=order_amount,
                                 tax_code=get_config(ConfigKeysEnum.STRIPE_TAX_CODE, "txcd_10103101"),
@@ -57,8 +93,9 @@ def create_payment_intent(user_bundle_order: UserOrderModel, user_email: str,
             currency=currency,
             payment_method_types=["card"],
             description=f"Bundle order ({user_bundle_order.order_type}) for bundle {user_bundle_order.bundle_id}",
-            metadata=metadata,
-            customer=customer.id
+            metadata=with_tenant_metadata(metadata),
+            customer=customer.id,
+            **stripe_request_options()
         )
         return payment_intent, tax
 
@@ -83,7 +120,8 @@ def calculate_tax(currency: str, amount: float, reference: str, tax_code: str,
                 # "address": customer_address,
                 # "address_source": "billing",  # or "billing" depending on your flow
                 "ip_address": request_ip,
-            }
+            },
+            **stripe_request_options()
         )
         return calc
     except stripe.error.StripeError as e:
@@ -96,12 +134,12 @@ def create_wallet_top_up_intent(user_email: str, amount: float, currency: str, m
     try:
         tax = None
         logger.info("Creating payment intent for wallet top-up")
-        customers = stripe.Customer.list(email=user_email)
+        customers = stripe.Customer.list(email=user_email, **stripe_request_options())
         if not customers:
-            customer = stripe.Customer.create(email=user_email)
+            customer = stripe.Customer.create(email=user_email, **stripe_request_options())
         else:
             customer = customers.get("data")[0]
-        if os.getenv("STRIPE_AUTOMATIC_TAX", "false").lower() in ("true", "1", "yes"):
+        if is_stripe_automatic_tax_enabled():
             logger.info(f"Automatic tax calculation enabled, calculating tax for amount {amount}")
             tax = calculate_tax(currency=currency, amount=amount,
                                 tax_code=get_config(ConfigKeysEnum.STRIPE_TAX_CODE, "txcd_10103101"),
@@ -122,8 +160,9 @@ def create_wallet_top_up_intent(user_email: str, amount: float, currency: str, m
             currency=currency,
             payment_method_types=["card"],
             description=f"Top-up for user {user_email} for amount {amount / 100:.2f} {currency}",
-            metadata=metadata,
-            customer=customer.id
+            metadata=with_tenant_metadata(metadata),
+            customer=customer.id,
+            **stripe_request_options()
         )
         return payment_intent, tax
 
@@ -137,6 +176,7 @@ def create_payment_ephemeral(customer_id: str):
         ephemeral = stripe.EphemeralKey.create(
             customer=customer_id,
             stripe_version='2024-09-30.acacia',
+            **stripe_request_options()
         )
         logger.info("Ephemeral created: %s", ephemeral)
         return ephemeral
@@ -148,11 +188,11 @@ def create_payment_ephemeral(customer_id: str):
 def stripe_get_payment_details(intent_code) -> PaymentDetailsDTO | None:
     if not intent_code:
         return None
-    payment: PaymentIntent = stripe.PaymentIntent.retrieve(intent_code)
+    payment: PaymentIntent = stripe.PaymentIntent.retrieve(intent_code, **stripe_request_options())
     if not payment.latest_charge:
         return None
     charge_id = payment.latest_charge
-    charge: Charge = stripe.Charge.retrieve(charge_id)
+    charge: Charge = stripe.Charge.retrieve(charge_id, **stripe_request_options())
     address_details = charge.billing_details.address
     if address_details:
         address = (address_details.get("country") or "N/A") + "," + (address_details.get("postal_code") or "N/A")
@@ -224,6 +264,9 @@ def create_hosted_checkout_session(user_email: str, amount: int, currency: str, 
     the Session Stripe already created rather than opening a second payment page.
     """
     try:
+        # Multi-tenant mode: the tenant GUID goes on the Session and on its PaymentIntent (the webhook reads it
+        # from the PaymentIntent). Single-tenant mode: `metadata` unchanged.
+        session_metadata = with_tenant_metadata(metadata)
         session = stripe.checkout.Session.create(
             mode="payment",
             customer_email=user_email,
@@ -236,14 +279,15 @@ def create_hosted_checkout_session(user_email: str, amount: int, currency: str, 
                 "quantity": 1,
             }],
             payment_intent_data={
-                "metadata": metadata,
+                "metadata": session_metadata,
                 "description": description or product_name,
             },
-            metadata=metadata,
+            metadata=session_metadata,
             success_url=success_url,
             cancel_url=cancel_url,
             expires_at=int(expires_at),
             idempotency_key=idempotency_key,
+            **stripe_request_options()
         )
         logger.info(f"created hosted checkout session for order {metadata.get('order_id')}")
         return session

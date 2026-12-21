@@ -23,6 +23,7 @@ from app.schemas.response import Response, ResponseHelper
 from app.schemas.user_wallet import UserWalletRequestDto, TopUpWalletRequest
 from app.schemas.user_wallet import UserWalletResponse
 from app.services.currency_service import CurrencyService
+from app.tenancy import bind_current_tenant
 
 
 class UserWalletService:
@@ -97,14 +98,14 @@ class UserWalletService:
             })
             # send_push=False: a refund credit sends its own notification, not "top-up succeeded"
             if amount > 0 and send_push:
-                thread = threading.Thread(target=self.__send_push,
+                thread = threading.Thread(target=bind_current_tenant(self.__send_push),
                                           args=(notification_amount, transaction_currency, user_id))
                 thread.start()
             try:
                 send_notification = os.getenv("SEND_WALLET_TOPUP_NOTIFICATION", "false").lower() in (
                     "true", "1", "yes")
                 if send_notification and source == UserWalletTransactionSource.TOP_UP_WALLET and transaction is not None:
-                    email_thread = threading.Thread(target=self.__send_top_up_admin_email,
+                    email_thread = threading.Thread(target=bind_current_tenant(self.__send_top_up_admin_email),
                                                     args=(user, user_wallet, transaction, payment_reference))
                     email_thread.start()
             except Exception as e:

@@ -37,6 +37,7 @@ from app.config.config import get_email_template, send_email
 from app.config.constants import UserWalletTransactionSource
 from app.config.db import OrderRefundStatusEnum, OrderStatusEnum, PaymentTypeEnum
 from app.config.helper import get_config
+from app.config.utils import stripe_request_options
 from app.config.notification_types import send_order_refunded_notification
 from app.config.push_notification_manager import fcm_service
 from app.exceptions import OrderFulfilmentFailedException
@@ -207,6 +208,7 @@ class OrderRefundService:
                 reason="requested_by_customer",
                 metadata={"order_id": row.order_id, "cause": "order_not_fulfilled"},
                 idempotency_key=f"{STRIPE_REFUND_IDEMPOTENCY_PREFIX}{row.order_id}",
+                **stripe_request_options(),
             )
             amount = (getattr(refund, "amount", 0) or 0) / 100
             currency = (getattr(refund, "currency", "") or "").upper()
@@ -231,6 +233,7 @@ class OrderRefundService:
                 mode="full",
                 original_transaction=row.tax_transaction_id,
                 reference=f"{STRIPE_REFUND_IDEMPOTENCY_PREFIX}{row.order_id}",
+                **stripe_request_options(),
             )
             self.__refund_repo.transition(row.order_id, OrderRefundStatusEnum.REFUNDED,
                                           {"tax_reversal_id": getattr(reversal, "id", None), "updated_at": _now()})

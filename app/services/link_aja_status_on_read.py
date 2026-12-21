@@ -27,6 +27,7 @@ from app.config.db import OrderStatusEnum, PaymentTypeEnum
 from app.i18n import translate
 from app.models.user import UserOrderModel
 from app.services.integration.link_aja import is_link_aja_enabled
+from app.tenancy import is_env_mode
 
 INQUIRY_TIMEOUT_SECONDS = 5.0
 MIN_INTERVAL_SECONDS = 5.0
@@ -36,8 +37,12 @@ _TRUTHY = ("true", "1", "yes", "on")
 
 
 def is_status_on_read_enabled() -> bool:
-    """LINKAJA_STATUS_ON_READ_ENABLED: off unless explicitly true/1/yes/on."""
-    return (os.getenv("LINKAJA_STATUS_ON_READ_ENABLED") or "").strip().lower() in _TRUTHY
+    """LINKAJA_STATUS_ON_READ_ENABLED: off unless explicitly true/1/yes/on.
+    Multi-tenant mode: the current tenant's setting."""
+    if is_env_mode():
+        return (os.getenv("LINKAJA_STATUS_ON_READ_ENABLED") or "").strip().lower() in _TRUTHY
+    from app.tenancy import get_tenant_setting
+    return (get_tenant_setting("LINKAJA_STATUS_ON_READ_ENABLED") or "").strip().lower() in _TRUTHY
 
 
 def applies_to(order: UserOrderModel) -> bool:
@@ -95,6 +100,10 @@ class LinkAjaStatusOnRead:
         self.__throttle = throttle or InquiryThrottle()
 
     def __callbacks(self):
+        if self.__callback_service is None and not is_env_mode():
+            # The checker is process-wide: the callback service (its repos) is the current tenant's.
+            from app.services.link_aja_callback_service import tenant_callback_service
+            return tenant_callback_service()
         if self.__callback_service is None:
             # Built on first LinkAja use only; imported here to keep this module light.
             from app.services.link_aja_callback_service import LinkAjaCallbackService

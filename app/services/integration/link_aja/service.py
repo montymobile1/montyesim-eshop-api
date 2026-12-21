@@ -44,7 +44,7 @@ from .dto import (
     map_provider_status,
 )
 from .order_data import LinkAjaOrderData
-from .return_url import notify_url_for_order
+from .return_url import notify_url_for_order, with_tenant_guid
 from .exceptions import (
     LinkAjaCallbackInvalidException,
     LinkAjaCallbackVerificationException,
@@ -65,6 +65,12 @@ from .signature import (
     verify_notify_signature,
 )
 from .token_cache import TokenCache, shared_token_cache
+
+
+def _env_mode() -> bool:
+    """Single-tenant mode (TENANT_PROVIDER=env, the default). Imported lazily (no import cycle)."""
+    from app.tenancy import is_env_mode
+    return is_env_mode()
 
 # SNAP service codes / response codes (spec v1.1). responseCode = HTTP status
 # + service code + case code (§5.2).
@@ -112,21 +118,38 @@ class LinkAjaService:
     def __init__(self, config: Optional[LinkAjaConfig] = None,
                  client: Optional[LinkAjaHttpClient] = None,
                  token_cache: Optional[TokenCache] = None):
+        # Multi-tenant mode: a service built without explicit parts is shared by every tenant (e.g. held by a
+        # singleton), so its config, client and token cache are those of the tenant current at each call.
+        self.__tenant_bound = config is None and client is None and token_cache is None and not _env_mode()
+        if self.__tenant_bound:
+            return
         self.__config = config or LinkAjaConfig.from_env()
         self.__client = client or LinkAjaHttpClient(self.__config)
         self.__token_cache = token_cache or shared_token_cache(self.__config.base_url,
                                                                self.__config.client_id)
 
+    def __tenant_service(self) -> "LinkAjaService":
+        """The current tenant's service, built from its values once per tenant (settings version).
+        NoTenantError when no tenant is set: never another tenant's credentials."""
+        from app.tenancy import tenant_resource
+        return tenant_resource("link_aja_service", lambda tenant: LinkAjaService(config=LinkAjaConfig.from_env()))
+
     @property
     def config(self) -> LinkAjaConfig:
+        if self.__tenant_bound:
+            return self.__tenant_service().config
         return self.__config
 
     @property
     def client(self) -> LinkAjaHttpClient:
+        if self.__tenant_bound:
+            return self.__tenant_service().client
         return self.__client
 
     @property
     def token_cache(self) -> TokenCache:
+        if self.__tenant_bound:
+            return self.__tenant_service().token_cache
         return self.__token_cache
 
     # ------------------------------------------------------------------
@@ -134,11 +157,11 @@ class LinkAjaService:
     # ------------------------------------------------------------------
 
     def is_enabled(self) -> bool:
-        return self.__config.enabled
+        return self.config.enabled
 
     def ensure_enabled(self) -> None:
         """Fail closed unless this deployment has opted into LinkAja."""
-        if not self.__config.enabled:
+        if not self.config.enabled:
             raise LinkAjaDisabledException(
                 details="Payment type LinkAja is not enabled on this deployment")
 
@@ -150,7 +173,7 @@ class LinkAjaService:
         expected to have.
         """
         self.ensure_enabled()
-        self.__config.validate_for_payment()
+        self.config.validate_for_payment()
 
     # ------------------------------------------------------------------
     # Authentication
@@ -160,12 +183,12 @@ class LinkAjaService:
         """Return a valid B2B access token, fetching one only when the cached
         token is missing or about to expire (spec p.10: 900 s lifetime)."""
         self.ensure_payments_available()
-        return await self.__token_cache.get(self._fetch_token)
+        return await self.token_cache.get(self._fetch_token)
 
     async def _fetch_token(self) -> tuple[str, Optional[float]]:
         method, headers, body = self._build_auth_request()
-        payload = await self.__client.request_json(
-            method=method, path=self.__config.auth_path,
+        payload = await self.client.request_json(
+            method=method, path=self.config.auth_path,
             operation="authentication", json_body=body, headers=headers)
         return self._parse_auth_response(payload), _parse_expires_in(payload.get("expiresIn"))
 
@@ -175,8 +198,8 @@ class LinkAjaService:
         headers = {
             "Content-Type": "application/json",
             "X-TIMESTAMP": timestamp,
-            "X-CLIENT-KEY": self.__config.client_id,
-            "X-SIGNATURE": token_signature(self._private_key(), self.__config.client_id, timestamp),
+            "X-CLIENT-KEY": self.config.client_id,
+            "X-SIGNATURE": token_signature(self._private_key(), self.config.client_id, timestamp),
         }
         return "POST", headers, {"grantType": "client_credentials"}
 
@@ -189,10 +212,10 @@ class LinkAjaService:
         return token
 
     def _private_key(self):
-        pem = self.__config.private_key
-        if not pem and self.__config.private_key_path:
+        pem = self.config.private_key
+        if not pem and self.config.private_key_path:
             try:
-                with open(self.__config.private_key_path, encoding="utf-8") as key_file:
+                with open(self.config.private_key_path, encoding="utf-8") as key_file:
                     pem = key_file.read()
             except OSError as exc:
                 raise LinkAjaConfigurationException(
@@ -200,10 +223,10 @@ class LinkAjaService:
         return load_private_key(pem)
 
     def _notify_public_key(self):
-        pem = self.__config.notify_public_key
-        if not pem and self.__config.notify_public_key_path:
+        pem = self.config.notify_public_key
+        if not pem and self.config.notify_public_key_path:
             try:
-                with open(self.__config.notify_public_key_path, encoding="utf-8") as key_file:
+                with open(self.config.notify_public_key_path, encoding="utf-8") as key_file:
                     pem = key_file.read()
             except OSError as exc:
                 raise LinkAjaConfigurationException(
@@ -222,10 +245,10 @@ class LinkAjaService:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
             "X-TIMESTAMP": timestamp,
-            "X-SIGNATURE": service_signature(self.__config.client_secret, method, path, token, body, timestamp),
-            "X-PARTNER-ID": self.__config.partner_id,
+            "X-SIGNATURE": service_signature(self.config.client_secret, method, path, token, body, timestamp),
+            "X-PARTNER-ID": self.config.partner_id,
             "X-EXTERNAL-ID": external_id(),
-            "CHANNEL-ID": self.__config.channel_id,
+            "CHANNEL-ID": self.config.channel_id,
         }
 
     async def _signed_post(self, path: str, body: dict, operation: str,
@@ -239,14 +262,14 @@ class LinkAjaService:
             headers = self._auth_headers(token, "POST", self._signing_path(path), content)
             headers.update(extra_headers or {})
             try:
-                return await self.__client.request_json(
+                return await self.client.request_json(
                     method="POST", path=path, operation=operation, json_body=body,
                     headers=headers, content=content, tolerated_statuses=tolerated_statuses)
             except LinkAjaProviderException as exc:
                 if exc.status_code == 401 and attempt == 1:
                     logger.warning(f"[LinkAja] {operation} rejected the access token; "
                                    f"refreshing it and retrying once")
-                    self.__token_cache.invalidate()
+                    self.token_cache.invalidate()
                     continue
                 raise
         raise AssertionError("unreachable")  # pragma: no cover
@@ -273,14 +296,14 @@ class LinkAjaService:
 
         # Built before authenticating so a conversion/config error costs no HTTP call.
         body = self._build_create_payment_body(payment_request)
-        extra = {"User-Agent": self.__config.user_agent} if self.__config.user_agent else None
-        payload = await self._signed_post(self.__config.create_payment_path, body,
+        extra = {"User-Agent": self.config.user_agent} if self.config.user_agent else None
+        payload = await self._signed_post(self.config.create_payment_path, body,
                                           "payment creation", extra_headers=extra)
         result = self._parse_create_payment(payload)
         # Echo exactly what was asked for, so the caller can persist it and the
         # notify can be reconciled against it later.
         return result.model_copy(update={"amount": body["amount"]["value"],
-                                         "usd_to_idr_rate": self.__config.usd_to_idr_rate})
+                                         "usd_to_idr_rate": self.config.usd_to_idr_rate})
 
     def _build_create_payment_body(self, payment_request: LinkAjaPaymentRequest) -> dict:
         """Request body of §4.2 (p.11-12). `urlParams` is the v1.1 name (p.2
@@ -290,29 +313,45 @@ class LinkAjaService:
         id is appended (?order_id=...) because LinkAja also opens this URL to
         send the customer back; see return_url.py."""
         value = to_linkaja_amount(payment_request.amount_minor_units, payment_request.currency,
-                                  self.__config.usd_to_idr_rate)
+                                  self.config.usd_to_idr_rate)
         return {
             "partnerReferenceNo": payment_request.merchant_order_id,
-            "merchantId": self.__config.merchant_id,
-            "terminalId": self.__config.terminal_id,
+            "merchantId": self.config.merchant_id,
+            "terminalId": self.config.terminal_id,
             "amount": {"value": value, "currency": LINKAJA_CURRENCY},
             "urlParams": [{
-                "url": notify_url_for_order(payment_request.notify_url or self.__config.notify_url,
-                                            payment_request.merchant_order_id),
-                "type": self.__config.url_param_type,
-                "isDeeplink": self.__config.url_param_is_deeplink,
+                "url": self._notify_url(payment_request),
+                "type": self.config.url_param_type,
+                "isDeeplink": self.config.url_param_is_deeplink,
             }],
             "additionalInfo": {
                 "trxDate": trx_date(),
-                "terminalName": self.__config.terminal_name,
+                "terminalName": self.config.terminal_name,
                 "items": [{
                     "id": "1",
-                    "name": payment_request.description or self.__config.merchant_id,
+                    "name": payment_request.description or self.config.merchant_id,
                     "unitPrice": value,
                     "qty": "1",
                 }],
             },
         }
+
+    def _notify_url(self, payment_request: LinkAjaPaymentRequest) -> str:
+        """urlParams[0].url: our notify URL with ?order_id=<order id>.
+
+        Multi-tenant mode: also &tenant_guid=<current tenant>. LinkAja POSTs the
+        notify to this URL and opens it for the customer's return (GET), so the
+        shared backend knows which tenant's public key verifies the notify and
+        which tenant's frontend to redirect to. The value is only a hint: the
+        notify is still verified with that tenant's key. Single-tenant mode: the
+        same URL as before.
+        """
+        url = notify_url_for_order(payment_request.notify_url or self.config.notify_url,
+                                   payment_request.merchant_order_id)
+        if _env_mode():
+            return url
+        from app.tenancy import current_tenant
+        return with_tenant_guid(url, current_tenant().guid)
 
     def _parse_create_payment(self, payload: dict) -> LinkAjaPaymentResult:
         """Response of §4.2 (p.12): responseCode 2005400, referenceNo, appRedirectUrl.
@@ -344,10 +383,10 @@ class LinkAjaService:
         body = {
             "originalPartnerReferenceNo": merchant_order_id,
             "serviceCode": STATUS_SERVICE_CODE,
-            "merchantId": self.__config.merchant_id,
-            "additionalInfo": {"terminalId": self.__config.terminal_id},
+            "merchantId": self.config.merchant_id,
+            "additionalInfo": {"terminalId": self.config.terminal_id},
         }
-        payload = await self._signed_post(self.__config.payment_status_path, body, "status verification",
+        payload = await self._signed_post(self.config.payment_status_path, body, "status verification",
                                           tolerated_statuses=(404,))
         return self._parse_status_response(payload, merchant_order_id)
 
@@ -414,7 +453,7 @@ class LinkAjaService:
         `LINKAJA_NOTIFY_SIGNATURE_FORMS` (default: the path, no query string).
         """
         self.ensure_enabled()
-        self.__config.validate_for_callback()
+        self.config.validate_for_callback()
         self._verify_signature(raw_body, headers, request_path, query_string, request_url)
         return self._parse_callback_body(raw_body)
 
@@ -425,15 +464,15 @@ class LinkAjaService:
         gave LinkAja), so a TLS-terminating proxy cannot change it; the request
         URL is only the fallback.
         """
-        if self.__config.notify_endpoint_url:
-            return [("pinned", self.__config.notify_endpoint_url)]
+        if self.config.notify_endpoint_url:
+            return [("pinned", self.config.notify_endpoint_url)]
         if not request_path:
             return []
         with_query = f"{request_path}?{query_string}" if query_string else request_path
-        origin = urlsplit(self.__config.notify_url or request_url)
+        origin = urlsplit(self.config.notify_url or request_url)
         full_url = f"{origin.scheme}://{origin.netloc}{with_query}" if origin.scheme and origin.netloc else ""
         values = {"path": request_path, "path_query": with_query, "full_url": full_url}
-        return [(form, values[form]) for form in self.__config.signature_forms() if values[form]]
+        return [(form, values[form]) for form in self.config.signature_forms() if values[form]]
 
     def _verify_signature(self, raw_body: bytes, headers: Mapping[str, str], request_path: str = "",
                           query_string: str = "", request_url: str = "") -> None:
@@ -499,7 +538,7 @@ class LinkAjaService:
             raise LinkAjaCallbackInvalidException(
                 details=f"LinkAja notify currency {currency} is not {LINKAJA_CURRENCY}",
                 snap_response_code="4005601", snap_response_message="Invalid Field Format amount.currency")
-        if merchant_id != self.__config.merchant_id:
+        if merchant_id != self.config.merchant_id:
             logger.error(f"[LinkAja] notify for order {order_id} carries another merchantId")
             raise LinkAjaCallbackInvalidException(
                 details="LinkAja notify merchantId does not match this merchant",
@@ -564,9 +603,9 @@ class LinkAjaService:
         created, and the only thing a notify's amount is reconciled against."""
         self.ensure_payments_available()
         return LinkAjaOrderData(
-            amount=to_linkaja_amount(amount_minor_units, currency, self.__config.usd_to_idr_rate),
+            amount=to_linkaja_amount(amount_minor_units, currency, self.config.usd_to_idr_rate),
             currency=LINKAJA_CURRENCY,
-            usd_to_idr_rate=self.__config.usd_to_idr_rate,
+            usd_to_idr_rate=self.config.usd_to_idr_rate,
             order_amount_minor_units=int(amount_minor_units),
             quoted_at=snap_timestamp(),
         )

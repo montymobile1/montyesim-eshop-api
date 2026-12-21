@@ -1,4 +1,7 @@
+import base64
+import binascii
 import os
+import re
 import secrets
 from datetime import datetime, timezone
 from io import BytesIO
@@ -6,13 +9,13 @@ from io import BytesIO
 import httpx
 import qrcode
 from dotenv import load_dotenv
-from jinja2 import Environment, FileSystemLoader, Template
+from jinja2 import ChoiceLoader, Environment, FileSystemLoader, FunctionLoader, Template
 from loguru import logger
 from pydantic import EmailStr
 from supabase import create_client, Client
 from supabase.lib.client_options import SyncClientOptions
 
-from app.config.helper import MissingSecretError, get_config, get_secret
+from app.config.helper import MissingSecretError, get_config, get_env_or_tenant_setting, get_secret
 from app.services.integration.dcb_service import DCBService
 from app.services.integration.esim_hub_service import EsimHubService
 
@@ -37,6 +40,12 @@ SMTP_USE_TLS = os.getenv("SMTP_USE_TLS", "false").lower() in ("true", "1", "yes"
 
 USERNAME = os.getenv("SMTP_USERNAME", "<EMAIL>")
 PASSWORD = os.getenv("SMTP_PASSWORD", "<PASSWORD>")
+
+# Multi-tenant mode: a tenant's own email template is the tenant secret EMAIL_TEMPLATE_<NAME>, NAME being the
+# template file name without its extension, upper case, every character other than A-Z / 0-9 replaced by "_"
+# (otp_email.htm -> EMAIL_TEMPLATE_OTP_EMAIL). The value is the template's UTF-8 text, base64-encoded. A template
+# the tenant does not provide is read from the bundled files (EMAIL_TEMPLATES_PATH, default app/email_templates).
+EMAIL_TEMPLATE_SECRET_PREFIX = "EMAIL_TEMPLATE_"
 
 
 def _env_mode() -> bool:
@@ -118,22 +127,39 @@ def shared_supabase_client() -> Client:
     return tenant_resource("supabase", lambda tenant: _new_supabase_client(*_tenant_supabase_values(tenant)))
 
 
+def esim_hub_tenant_key() -> str | None:
+    """The eSIM Hub "Tenant" header: os.getenv in single-tenant mode (as before), the current tenant's
+    ESIM_HUB_TENANT_KEY secret in multi-tenant mode (MissingSecretError naming the key when it is not set)."""
+    if _env_mode():
+        return os.getenv("ESIM_HUB_TENANT_KEY")
+    return get_secret("ESIM_HUB_TENANT_KEY")
+
+
 def esim_hub_service_instance():
+    if _env_mode():
+        return EsimHubService(
+            base_url=os.getenv("ESIM_HUB_BASE_URL"),
+            api_key=get_secret("ESIM_HUB_API_KEY"),
+            tenant_key=os.getenv("ESIM_HUB_TENANT_KEY"))
+    # Multi-tenant mode: every value of the instance is the current tenant's, read once here.
     return EsimHubService(
-        base_url=os.getenv("ESIM_HUB_BASE_URL"),
+        base_url=get_env_or_tenant_setting("ESIM_HUB_BASE_URL"),
         api_key=get_secret("ESIM_HUB_API_KEY"),
-        tenant_key=os.getenv("ESIM_HUB_TENANT_KEY"))
+        tenant_key=esim_hub_tenant_key(),
+        tenant_urls={key: get_env_or_tenant_setting(key)
+                     for key in ("ESIM_HUB_BASE_URL2", "ESIM_HUB_CONSUMPTION_API_URL")})
 
 
 def dcb_service_instance() -> DCBService:
     provider = get_config("DEFAULT_DCB_PROVIDER", "NONE").upper()
     if provider == "MONTY":
         from app.services.integration.monty_dcb import MontyDCBService
-        return MontyDCBService(base_url=os.getenv("DCB_SEND_OTP_URL", ""))
+        return MontyDCBService(base_url=get_env_or_tenant_setting("DCB_SEND_OTP_URL", ""))
     elif provider == "DCB_HUB":
         from app.services.integration.hub_dcb_service import HubDcbService
         return HubDcbService()
-    return DCBService(send_otp_url=os.getenv("DCB_SEND_OTP_URL", ""), verify_otp_url="", api_key="", charge_url="")
+    return DCBService(send_otp_url=get_env_or_tenant_setting("DCB_SEND_OTP_URL", ""), verify_otp_url="", api_key="",
+                      charge_url="")
 
 
 def link_aja_service_instance() -> "LinkAjaService":
@@ -182,6 +208,33 @@ def authenticate(email: str | EmailStr, data: dict):
     })
 
 
+def smtp_settings() -> tuple:
+    """(server, port, use_tls, username, password) used by send_email.
+
+    Single-tenant mode: the module values read at import (SMTP_SERVER, SMTP_PORT, SMTP_USE_TLS, USERNAME,
+    PASSWORD), exactly as before. Multi-tenant mode: the current tenant's settings SMTP_SERVER (default
+    smtp.gmail.com), SMTP_PORT (default 587), SMTP_USE_TLS (default false) and secrets SMTP_USERNAME /
+    SMTP_PASSWORD (None when not set: send_email then raises "Missing required email configuration"; never
+    another tenant's account, never the placeholders). Never log the username or password.
+    """
+    if _env_mode():
+        return SMTP_SERVER, SMTP_PORT, SMTP_USE_TLS, USERNAME, PASSWORD
+    from app.tenancy import current_tenant
+    tenant = current_tenant()
+    use_tls = (tenant.setting("SMTP_USE_TLS", "false") or "false").lower() in ("true", "1", "yes")
+    return (tenant.setting("SMTP_SERVER", "smtp.gmail.com"), tenant.setting("SMTP_PORT", "587"), use_tls,
+            tenant.optional_secret("SMTP_USERNAME"), tenant.optional_secret("SMTP_PASSWORD"))
+
+
+def smtp_account_configured() -> bool:
+    """The SMTP account (username and password) is set: the environment's in single-tenant mode (the same test
+    as admin_mailer.smtp_configured), the current tenant's secrets in multi-tenant mode."""
+    if _env_mode():
+        return bool((os.getenv("SMTP_USERNAME") or "").strip() and (os.getenv("SMTP_PASSWORD") or "").strip())
+    _, _, _, username, password = smtp_settings()
+    return bool((username or "").strip() and (password or "").strip())
+
+
 def send_email(subject: str, html_content: str, recipients: str, attachment: BytesIO = None):
     """
     Send an email with optional attachment.
@@ -196,7 +249,8 @@ def send_email(subject: str, html_content: str, recipients: str, attachment: Byt
         ValueError: If required email configuration is missing
         smtplib.SMTPException: If there's an error sending the email
     """
-    if not all([SMTP_SERVER, SMTP_PORT, USERNAME, PASSWORD]):
+    smtp_server, smtp_port, smtp_use_tls, username, password = smtp_settings()
+    if not all([smtp_server, smtp_port, username, password]):
         raise ValueError("Missing required email configuration")
 
     import smtplib
@@ -231,17 +285,17 @@ def send_email(subject: str, html_content: str, recipients: str, attachment: Byt
             encoders.encode_base64(img)
             img.add_header('Content-Disposition', 'attachment', filename='qr_code.png')
             msg.attach(img)
-        logger.info(f"opening SMTP connection to {SMTP_SERVER}:{SMTP_PORT}")
+        logger.info(f"opening SMTP connection to {smtp_server}:{smtp_port}")
         # Send email
-        if SMTP_USE_TLS:
-            with smtplib.SMTP_SSL(SMTP_SERVER, int(SMTP_PORT), timeout=10) as server:
-                server.login(USERNAME, PASSWORD)
+        if smtp_use_tls:
+            with smtplib.SMTP_SSL(smtp_server, int(smtp_port), timeout=10) as server:
+                server.login(username, password)
                 server.send_message(msg)
                 logger.info(f"Email sent successfully to {recipients}")
         else:
-            with smtplib.SMTP(SMTP_SERVER, int(SMTP_PORT), timeout=10) as server:
+            with smtplib.SMTP(smtp_server, int(smtp_port), timeout=10) as server:
                 server.starttls()
-                server.login(USERNAME, PASSWORD)
+                server.login(username, password)
                 server.send_message(msg)
                 logger.info(f"Email sent successfully to {recipients}")
     except smtplib.SMTPException as e:
@@ -264,11 +318,40 @@ def generate_otp():
     return str(secrets.randbelow(900000) + 100000)
 
 
+def email_template_secret_key(template_name: str) -> str:
+    """Name of the tenant secret holding its own copy of a template: otp_email.htm -> EMAIL_TEMPLATE_OTP_EMAIL."""
+    stem = os.path.splitext(os.path.basename(template_name))[0]
+    return EMAIL_TEMPLATE_SECRET_PREFIX + re.sub(r"[^A-Z0-9]", "_", stem.upper())
+
+
+def tenant_email_template_source(template_name: str) -> str | None:
+    """The current tenant's own text of a template (multi-tenant mode), or None: single-tenant mode, the tenant
+    provides none, or its value is not valid base64 UTF-8 (logged by key name, then the bundled file is used)."""
+    if _env_mode():
+        return None
+    from app.tenancy import get_optional_tenant_secret
+    key = email_template_secret_key(template_name)
+    encoded = get_optional_tenant_secret(key)
+    if not encoded:
+        return None
+    try:
+        return base64.b64decode(encoded, validate=True).decode("utf-8")
+    except (binascii.Error, ValueError):
+        logger.error(f"email template secret {key} is not base64-encoded UTF-8 text: the bundled template is used")
+        return None
+
+
 def get_email_template(template_name: str) -> Template | None:
     """
     Load an email template from the template's directory.
+    Multi-tenant mode: the current tenant's own template (EMAIL_TEMPLATE_<NAME> secret) when it provides one,
+    else the bundled file. A new Environment per call: nothing is cached across tenants.
     """
     try:
+        if not _env_mode():
+            loader = ChoiceLoader([FunctionLoader(tenant_email_template_source),
+                                   FileSystemLoader(os.getenv("EMAIL_TEMPLATES_PATH", "app/email_templates"))])
+            return Environment(loader=loader).get_template(template_name)
         env = Environment(loader=FileSystemLoader(os.getenv("EMAIL_TEMPLATES_PATH", "app/email_templates")))
         return env.get_template(template_name)
     except Exception as e:

@@ -14,6 +14,8 @@ from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ORDER_ID_PARAM = "order_id"
+# Multi-tenant mode only: same name as the payment metadata key (app.tenancy.TENANT_METADATA_KEY).
+TENANT_GUID_PARAM = "tenant_guid"
 ORDER_ID_PLACEHOLDER = "{order_id}"
 ICCID_PLACEHOLDER = "{iccid}"
 # ICCIDs are 19-20 digits; some carry a trailing hex filler. Anything else is
@@ -33,6 +35,28 @@ def notify_url_for_order(notify_url: str, order_id: str) -> str:
     query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != ORDER_ID_PARAM]
     query.append((ORDER_ID_PARAM, str(order_id)))
     return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def with_tenant_guid(url: str, tenant_guid: str) -> str:
+    """Multi-tenant mode: `url` with `tenant_guid=<guid>` added to its query
+    string (an existing one is replaced). LinkAja calls this URL back as given
+    (notify POST and the customer's return GET), so the shared backend can find
+    the tenant before verifying the notify with that tenant's key."""
+    if not url or not tenant_guid:
+        return url
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != TENANT_GUID_PARAM]
+    query.append((TENANT_GUID_PARAM, str(tenant_guid)))
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def tenant_guid_from_query(query_string: Optional[str]) -> Optional[str]:
+    """The `tenant_guid` added by with_tenant_guid, or None. Untrusted: only
+    selects which tenant's key must verify the notify."""
+    for key, value in parse_qsl(query_string or "", keep_blank_values=True):
+        if key == TENANT_GUID_PARAM and value.strip():
+            return value.strip()
+    return None
 
 
 def valid_order_id(raw: Optional[str]) -> Optional[str]:

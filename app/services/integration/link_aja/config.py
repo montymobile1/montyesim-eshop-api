@@ -18,6 +18,13 @@ Two categories of value are declared:
 
 Spec reference: "LinkAja Applink SNAP" v1.1 (2025-05-08), §4.3 Inform Payment
 and §5.1.3 signature for debit notify.
+
+Multi-tenant mode (TENANT_PROVIDER other than env): the same names are read from
+the current tenant instead of the environment - names that look like secrets
+(LINKAJA_CLIENT_SECRET, LINKAJA_PRIVATE_KEY, LINKAJA_NOTIFY_PUBLIC_KEY, see
+app.config.helper.is_secret_key) from its secrets, the others from its settings.
+Outside any tenant the values are empty (LinkAja disabled, fail closed), except
+is_link_aja_enabled(), which then says whether any live tenant has it enabled.
 """
 
 import os
@@ -61,9 +68,41 @@ DEFAULT_PAYMENT_URL_TTL_SECONDS = 300
 DEFAULT_NOTIFY_SIGNATURE_FORMS = "path"
 
 
+def _env_mode() -> bool:
+    """Single-tenant mode (TENANT_PROVIDER=env, the default). Imported lazily: importing this module must
+    stay free of side effects and import cycles."""
+    from app.tenancy import is_env_mode
+    return is_env_mode()
+
+
+def _current_tenant():
+    """The current tenant, or None when no tenant is set (multi-tenant mode, outside a request or job)."""
+    from app.tenancy import NoTenantError, current_tenant
+    try:
+        return current_tenant()
+    except NoTenantError:
+        return None
+
+
+def _tenant_value(tenant, name: str, default: str) -> str:
+    from app.config.helper import is_secret_key
+    if is_secret_key(name):
+        return tenant.optional_secret(name) or default
+    return tenant.setting(name, default)
+
+
 def _env(name: str, default: str = "") -> str:
-    """Read an env var, treating whitespace-only as absent."""
-    return (os.getenv(name, default) or "").strip()
+    """Read an env var, treating whitespace-only as absent.
+
+    Multi-tenant mode: the current tenant's value of the same name (`default`
+    when no tenant is set, so building a config never raises).
+    """
+    if _env_mode():
+        return (os.getenv(name, default) or "").strip()
+    tenant = _current_tenant()
+    if tenant is None:
+        return (default or "").strip()
+    return (_tenant_value(tenant, name, default) or "").strip()
 
 
 def _env_float(name: str, default: float) -> float:
@@ -103,8 +142,29 @@ def is_link_aja_enabled() -> bool:
     is allowed to execute on this deployment. Defaults to false, which is what
     keeps the shared QA deployment safe for resellers that have not onboarded
     LinkAja.
+
+    Multi-tenant mode: the current tenant's LINKAJA_ENABLED. Outside any tenant
+    (app startup, deciding whether to start the reconciliation job): True when
+    at least one live tenant has it enabled.
     """
+    if not _env_mode() and _current_tenant() is None:
+        return _any_live_tenant_enabled()
+    return _enabled_for_current()
+
+
+def _enabled_for_current() -> bool:
     return _env("LINKAJA_ENABLED", "false").lower() in TRUTHY
+
+
+def _any_live_tenant_enabled() -> bool:
+    from loguru import logger
+    from app.tenancy import get_tenant_provider
+    try:
+        tenants = get_tenant_provider().list_live()
+    except Exception as exc:  # the tenant source is unreachable: LinkAja stays off, nothing else fails
+        logger.error(f"[LinkAja] cannot list tenants to check LINKAJA_ENABLED: {type(exc).__name__}")
+        return False
+    return any((_tenant_value(t, "LINKAJA_ENABLED", "false") or "").strip().lower() in TRUTHY for t in tenants)
 
 
 @dataclass(frozen=True)
@@ -194,7 +254,7 @@ class LinkAjaConfig:
         explicit step so that merely constructing the service is always safe.
         """
         return cls(
-            enabled=is_link_aja_enabled(),
+            enabled=_enabled_for_current(),
             base_url=_env("LINKAJA_BASE_URL"),
             client_id=_env("LINKAJA_CLIENT_ID"),
             client_secret=_env("LINKAJA_CLIENT_SECRET"),

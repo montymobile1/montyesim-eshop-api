@@ -22,10 +22,15 @@ SECRET_HEADERS = ("Api-Key", "Tenant")
 
 class EsimHubService:
 
-    def __init__(self, base_url: str, api_key: str, tenant_key: str):
+    def __init__(self, base_url: str, api_key: str, tenant_key: str,
+                 tenant_urls: Optional[Dict[str, Optional[str]]] = None):
+        """tenant_urls: multi-tenant mode only, the tenant's ESIM_HUB_BASE_URL2 / ESIM_HUB_CONSUMPTION_API_URL
+        (see config.esim_hub_service_instance). None (single-tenant mode): read from the environment at call
+        time, exactly as before."""
         self.__api_key = api_key
         self.__base_url = base_url
         self.__tenant_key = tenant_key
+        self.__tenant_urls = tenant_urls
 
         self.__limits = httpx.Limits(
             max_keepalive_connections=int(os.getenv("MAX_KEEPALIVE_CONNECTIONS", 100)),
@@ -65,7 +70,7 @@ class EsimHubService:
             logger.error(f"error while getting catalog status {e}")
             catalog_status = {"success": False}
         try:
-            core_status = await self.__do_request(method="GET", path="/core", base_url=os.getenv("ESIM_HUB_BASE_URL2"))
+            core_status = await self.__do_request(method="GET", path="/core", base_url=self.__url("ESIM_HUB_BASE_URL2"))
         except Exception as e:
             logger.error(f"error while getting core status {e}")
             core_status = {"success": False}
@@ -85,7 +90,7 @@ class EsimHubService:
             "CountryCode": ""
         }
         response = await self.__do_request(method="GET", path=EsimHubEndpoint.API_GET_COUNTRIES,
-                                           base_url=os.getenv("ESIM_HUB_BASE_URL2"), params=params)
+                                           base_url=self.__url("ESIM_HUB_BASE_URL2"), params=params)
         if "success" not in response:
             raise EsimHubException(response)
         countries = []
@@ -166,7 +171,7 @@ class EsimHubService:
         }
         try:
             response = await self.__do_request("GET", EsimHubEndpoint.API_GET_ACTIVATION_CODE, params=params,
-                                               base_url=os.getenv("ESIM_HUB_BASE_URL2"))
+                                               base_url=self.__url("ESIM_HUB_BASE_URL2"))
             if "success" not in response:
                 logger.error(f"error while getting activation code {response}")
                 return None
@@ -200,7 +205,7 @@ class EsimHubService:
         try:
             response = await self.__do_request(method="POST", path=EsimHubEndpoint.API_CREATE_RESELLER_ORDER,
                                                body=request_body,
-                                               base_url=os.getenv("ESIM_HUB_BASE_URL2"))
+                                               base_url=self.__url("ESIM_HUB_BASE_URL2"))
             logger.debug(f"request body: {request_body}")
             logger.debug(f"response: {response}")
             if "success" not in response or response["success"] == False:
@@ -244,7 +249,7 @@ class EsimHubService:
         }
         response = await self.__do_request(method="POST", path=EsimHubEndpoint.API_CREATE_RESELLER_TOPUP,
                                            body=request_body,
-                                           base_url=os.getenv("ESIM_HUB_BASE_URL2"))
+                                           base_url=self.__url("ESIM_HUB_BASE_URL2"))
         logger.debug(f"request body: {request_body}")
         logger.debug(f"response: {response}")
         logger.info(response)
@@ -303,7 +308,7 @@ class EsimHubService:
         }
         response = await self.__do_request(method="GET",
                                            path=EsimHubEndpoint.API_GET_TOPUP_RELATED_BUNDLES,
-                                           base_url=os.getenv("ESIM_HUB_BASE_URL2"), params=params)
+                                           base_url=self.__url("ESIM_HUB_BASE_URL2"), params=params)
         if "success" not in response:
             raise EsimHubException(response)
         # Handle invalid order id or empty items
@@ -337,7 +342,7 @@ class EsimHubService:
             "orderId": order_id
         }
         response = await self.__do_request(method="GET", path=EsimHubEndpoint.API_GET_BUNDLE_CONSUMPTION,
-                                           base_url=os.getenv("ESIM_HUB_CONSUMPTION_API_URL"), params=params)
+                                           base_url=self.__url("ESIM_HUB_CONSUMPTION_API_URL"), params=params)
         logger.debug(f"get bundle consumption: {response}")
         logger.info(f"get bundle consumption: {response}")
         if "success" not in response:
@@ -411,6 +416,13 @@ class EsimHubService:
             logger.error("Failed to get exchange rates: {}".format(e))
             return []
 
+    def __url(self, key: str) -> Optional[str]:
+        """A secondary eSIM Hub address: os.getenv(key) in single-tenant mode (as before), the tenant's value in
+        multi-tenant mode."""
+        if self.__tenant_urls is None:
+            return os.getenv(key)
+        return self.__tenant_urls.get(key)
+
     async def __do_request(self,
                            method: Literal["GET", "OPTIONS", "HEAD", "POST", "PUT", "PATCH", "DELETE"], path: str,
                            headers: Optional[Dict[str, str]] = None,
@@ -463,7 +475,7 @@ class EsimHubService:
                 "bundleCode": bundle_id
             }
             response = await self.__do_request(method="GET", path=EsimHubEndpoint.API_CHECK_BUNDLE_APPLICABLE,
-                                               params=params, base_url=os.getenv("ESIM_HUB_BASE_URL2"))
+                                               params=params, base_url=self.__url("ESIM_HUB_BASE_URL2"))
             if "success" not in response:
                 return False
             return True
