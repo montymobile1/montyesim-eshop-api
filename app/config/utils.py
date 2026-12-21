@@ -10,11 +10,14 @@ from stripe import PaymentIntent, Charge
 from app.config.config import STRIPE_SECRET_KEY
 from app.config.constants import ErrorMessages
 from app.config.db import ConfigKeysEnum
-from app.config.helper import get_config, get_env_or_tenant_setting, get_secret
+from app.config.helper import EnvDefault, get_config, get_env_or_tenant_setting, get_secret
 from app.exceptions import CustomException
 from app.models.user import UserOrderModel
 from app.schemas.bundle import PaymentDetailsDTO
 from app.tenancy import is_env_mode, tenant_payment_metadata
+
+# Defaults that used to be os.getenv(...) in the signatures below (read at import): see EnvDefault.
+_DEFAULT_CURRENCY_ARG = EnvDefault("DEFAULT_CURRENCY")
 
 if is_env_mode():
     stripe.api_key = STRIPE_SECRET_KEY
@@ -55,9 +58,10 @@ def is_stripe_automatic_tax_enabled() -> bool:
 
 
 def create_payment_intent(user_bundle_order: UserOrderModel, user_email: str,
-                          metadata: dict, rate: float, currency: str = os.getenv("DEFAULT_CURRENCY"),
+                          metadata: dict, rate: float, currency: str = _DEFAULT_CURRENCY_ARG,
                           ip_address: str = None) -> tuple[
     PaymentIntent, stripe.tax.Calculation | None]:
+    currency = _DEFAULT_CURRENCY_ARG.resolve(currency)
     tax = None
     try:
         customers = stripe.Customer.list(email=user_email, **stripe_request_options())

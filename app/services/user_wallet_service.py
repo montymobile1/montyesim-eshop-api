@@ -9,7 +9,7 @@ from loguru import logger
 from app.config.config import get_email_template, send_email
 from app.config.constants import ErrorMessages, UserWalletTransactionSource
 from app.config.db import UserOrderType
-from app.config.helper import get_config
+from app.config.helper import EnvDefault, get_config, get_env_or_tenant_setting
 from app.config.notification_types import send_wallet_top_up_succeeded_notification
 from app.config.push_notification_manager import fcm_service
 from app.config.utils import create_wallet_top_up_intent, create_payment_ephemeral, parse_iso_datetime, \
@@ -24,6 +24,9 @@ from app.schemas.user_wallet import UserWalletRequestDto, TopUpWalletRequest
 from app.schemas.user_wallet import UserWalletResponse
 from app.services.currency_service import CurrencyService
 from app.tenancy import bind_current_tenant
+
+# Default that used to be os.getenv(...) in the signature below (read at import): see EnvDefault.
+_DEFAULT_CURRENCY_ARG = EnvDefault("DEFAULT_CURRENCY")
 
 
 class UserWalletService:
@@ -47,12 +50,13 @@ class UserWalletService:
         wallet = self.__create_wallet(user_id=user_wallet_request_dto.user_id, amount=user_wallet_request_dto.amount)
         return DtoMapper.to_user_wallet_response(wallet)
 
-    async def get_user_wallet_by_user_id(self, user_id: str, currency_code: str = os.getenv(
-        "DEFAULT_CURRENCY")) -> UserWalletResponse | None:
+    async def get_user_wallet_by_user_id(self, user_id: str, currency_code: str = _DEFAULT_CURRENCY_ARG) \
+            -> UserWalletResponse | None:
+        currency_code = _DEFAULT_CURRENCY_ARG.resolve(currency_code)
         wallet: UserWalletModel = self.__user_wallet_repo.get_first_by({"user_id": user_id})
         if not wallet:
             return None
-        wallet.amount = self.__currency_service.convert(from_currency=os.getenv("SYSTEM_CURRENCY", "USD"),
+        wallet.amount = self.__currency_service.convert(from_currency=get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD"),
                                                         to_currency=currency_code,
                                                         amount=wallet.amount)
         return DtoMapper.to_user_wallet_response(wallet)
@@ -67,7 +71,7 @@ class UserWalletService:
                 UserWalletResponse]:
         try:
             user: UsersCopyModel = self.__user_repo.get_first_by(where={"id": user_id})
-            transaction_currency = user.metadata.get("currency", os.getenv("SYSTEM_CURRENCY", "USD"))
+            transaction_currency = user.metadata.get("currency", get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD"))
 
             user_wallet: UserWalletModel = self.__user_wallet_repo.get_first_by(where={"user_id": user_id})
             if user_wallet is None:
@@ -102,7 +106,7 @@ class UserWalletService:
                                           args=(notification_amount, transaction_currency, user_id))
                 thread.start()
             try:
-                send_notification = os.getenv("SEND_WALLET_TOPUP_NOTIFICATION", "false").lower() in (
+                send_notification = get_env_or_tenant_setting("SEND_WALLET_TOPUP_NOTIFICATION", "false").lower() in (
                     "true", "1", "yes")
                 if send_notification and source == UserWalletTransactionSource.TOP_UP_WALLET and transaction is not None:
                     email_thread = threading.Thread(target=bind_current_tenant(self.__send_top_up_admin_email),
@@ -132,7 +136,7 @@ class UserWalletService:
         order_amount = amount
         if x_currency != user_wallet.currency:
             order_amount = self.__currency_service.convert(from_currency=x_currency,
-                                                           to_currency=os.getenv("SYSTEM_CURRENCY", "USD"),
+                                                           to_currency=get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD"),
                                                            amount=top_up_request.amount)
 
         if order_amount <= 0.5:
@@ -148,7 +152,7 @@ class UserWalletService:
             "bundle_id": None,
             "order_type": UserOrderType.WALLET_TOP_UP,
             "amount": order_amount,
-            "currency": os.getenv("SYSTEM_CURRENCY", "USD"),
+            "currency": get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD"),
             "bundle_data": "-",
             "searched_countries": "-",
             "anonymous_user_id": None,
@@ -167,13 +171,13 @@ class UserWalletService:
         order.payment_intent_code = intent.id
         self.__user_order_repo.update_by({"id": order.id}, data=order.model_dump(exclude={"id"}))
         ephemeral = create_payment_ephemeral(intent.customer)
-        response = PaymentIntentResponse(publishable_key=os.getenv("STRIPE_PUBLIC_KEY"),
-                                         merchant_identifier=os.getenv("MERCHANT_ID"),
+        response = PaymentIntentResponse(publishable_key=get_env_or_tenant_setting("STRIPE_PUBLIC_KEY"),
+                                         merchant_identifier=get_env_or_tenant_setting("MERCHANT_ID"),
                                          payment_intent_client_secret=intent.client_secret,
                                          customer_id=intent.customer,
                                          customer_ephemeral_key_secret=ephemeral.secret,
                                          test_env=not intent.livemode,
-                                         merchant_display_name=os.getenv("MERCHANT_DISPLAY_NAME"),
+                                         merchant_display_name=get_env_or_tenant_setting("MERCHANT_DISPLAY_NAME"),
                                          billing_country_code="GB",
                                          order_id=order.id,
                                          total_price_display=f"{top_up_request.amount:.2f} {x_currency}",
@@ -197,7 +201,7 @@ class UserWalletService:
 
     def __top_up_limit_reached(self, wallet_id: str) -> bool:
         try:
-            max_allowed = int(os.getenv("MAX_DAILY_TOP_UP_COUNT", "2"))
+            max_allowed = int(get_env_or_tenant_setting("MAX_DAILY_TOP_UP_COUNT", "2"))
         except ValueError:
             logger.error("invalid MAX_DAILY_TOP_UP_COUNT value, falling back to 2")
             max_allowed = 2
@@ -213,7 +217,7 @@ class UserWalletService:
         wallet = self.__user_wallet_repo.create(data={
             "user_id": user_id,
             "amount": amount,
-            "currency": os.getenv("SYSTEM_CURRENCY", "USD")
+            "currency": get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD")
         })
         logger.info(f"creating wallet for user {user_id}")
         return wallet
@@ -255,7 +259,7 @@ class UserWalletService:
             transaction_time = parse_iso_datetime(transaction.created_at) or datetime.now(timezone.utc)
             metadata = user.metadata or {}
             data = {
-                "reseller_name": get_config("RESELLER_NAME", os.getenv("MERCHANT_DISPLAY_NAME", "-")),
+                "reseller_name": get_config("RESELLER_NAME", get_env_or_tenant_setting("MERCHANT_DISPLAY_NAME", "-")),
                 "user_email": metadata.get("email", user.email),
                 "currency": user_wallet.currency,
                 "top_up_amount": f"{float(transaction.amount):.2f}",

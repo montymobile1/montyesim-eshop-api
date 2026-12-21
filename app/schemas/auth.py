@@ -25,7 +25,8 @@ class LoginRequest(BaseModel):
         if value is None:
             return value
         import re
-        regex = os.getenv("PHONE_REGEX", "^\+\d{1,3}\d{4,14}(?:x.+)?$")
+        from app.config.helper import get_env_or_tenant_setting
+        regex = get_env_or_tenant_setting("PHONE_REGEX", "^\+\d{1,3}\d{4,14}(?:x.+)?$")
         pattern = re.compile(regex)
         if not pattern.match(value):
             raise ValueError(ErrorMessages.INVALID_PHONE_NUMBER)

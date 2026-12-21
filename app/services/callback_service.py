@@ -12,7 +12,7 @@ from soupsieve.util import lower
 from app.config.config import STRIPE_WEBHOOK_SECRET, esim_hub_service_instance, send_email, get_email_template
 from app.config.constants import PaymentIntentEvents, UserWalletTransactionSource
 from app.config.db import PaymentTypeEnum
-from app.config.helper import MissingSecretError, get_config, get_secret
+from app.config.helper import MissingSecretError, get_config, get_secret, get_env_or_tenant_setting
 from app.config.notification_types import send_consumption_80_bundle_notification, \
     send_consumption_100_bundle_notification, send_plan_started_notification, \
     send_wallet_top_up_failed_notification
@@ -287,7 +287,7 @@ class CallbackService:
                 elif operation == "assign" or operation == "edit_price":
                     logger.info(f"{operation} for bundle {bundle_id} for reseller {reseller_id}")
                     bundle = await self.__esim_hub_service.get_bundle_by_id(bundle_id=bundle_id,
-                                                                            currency_code=os.getenv("DEFAULT_CURRENCY"))
+                                                                            currency_code=get_env_or_tenant_setting("DEFAULT_CURRENCY"))
                     if not bundle:
                         logger.error(f"bundle {bundle_id} not found in esim hub for reseller {reseller_id}")
                         await self.__sync_service.delete_bundle(bundle_id=bundle_id)
@@ -307,7 +307,7 @@ class CallbackService:
                 bundle = None
                 try:
                     bundle = await self.__esim_hub_service.get_bundle_by_id(bundle_id=bundle_id,
-                                                                            currency_code=os.getenv("DEFAULT_CURRENCY"))
+                                                                            currency_code=get_env_or_tenant_setting("DEFAULT_CURRENCY"))
                 except Exception as e:
                     logger.error(f"error while fetching bundle {bundle_id} from esim hub: {str(e)}")
                 finally:
@@ -461,7 +461,7 @@ class CallbackService:
 
     async def __send_email_80_consumption(self, user: UsersCopyModel, bundle_name, iccid):
         try:
-            msisdn = os.getenv("WHATSAPP_NUMBER", "")
+            msisdn = get_env_or_tenant_setting("WHATSAPP_NUMBER", "")
             if msisdn:
                 msisdn = msisdn.replace("+", "").replace("-", "").replace(" ", "")
             display_email = user.metadata.get("display_email", None)
@@ -484,7 +484,7 @@ class CallbackService:
 
     async def __send_email_100_consumption(self, user: UsersCopyModel, bundle_name, iccid):
         try:
-            msisdn = os.getenv("WHATSAPP_NUMBER", "")
+            msisdn = get_env_or_tenant_setting("WHATSAPP_NUMBER", "")
             if msisdn:
                 msisdn = msisdn.replace("+", "").replace("-", "").replace(" ", "")
             display_email = user.metadata.get("display_email", None)

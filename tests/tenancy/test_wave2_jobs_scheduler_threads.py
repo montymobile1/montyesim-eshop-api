@@ -23,8 +23,6 @@ class Source:
     def get(self, guid):
         return self.tenants.get(guid)
 
-    def get_by_host(self, host):
-        return None
 
     def get_by_reseller_id(self, reseller_id):
         return None
@@ -275,12 +273,14 @@ def test_wallet_push_and_email_threads_are_bound_to_the_tenant(multi):
     pushed = []
     service._UserWalletService__send_push = lambda *a: pushed.append(current_tenant().guid)
     service._UserWalletService__send_top_up_admin_email = lambda *a: pushed.append(("email", current_tenant().guid))
+    from dataclasses import replace
     from app.config.constants import UserWalletTransactionSource
+    # Wave 3b: SEND_WALLET_TOPUP_NOTIFICATION is a per-client setting (the tenant's, not the environment's).
+    tenant_a = replace(A, settings={**A.settings, "SEND_WALLET_TOPUP_NOTIFICATION": "true"})
     with patch.object(module.threading, "Thread", FakeThread), \
-            patch.dict("os.environ", {"SEND_WALLET_TOPUP_NOTIFICATION": "true"}), \
             patch.object(module.DtoMapper, "to_user_wallet_response", return_value="dto"), \
             patch.object(module.ResponseHelper, "success_data_response", return_value="ok"):
-        with tenant_scope(A):
+        with tenant_scope(tenant_a):
             assert service.add_wallet_transaction(5, "u", UserWalletTransactionSource.TOP_UP_WALLET,
                                                   order_currency="USD") == "ok"
     assert len(targets) == 2

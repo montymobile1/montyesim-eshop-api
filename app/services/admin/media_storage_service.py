@@ -76,10 +76,22 @@ class StoredMedia:
 class MediaStorageService:
     def __init__(self, bucket: Optional[str] = None, client_factory: Callable = supabase_client,
                  cleanup_queue: Optional[StorageCleanupQueueRepo] = None):
-        self.bucket = bucket or os.getenv("ADMIN_MEDIA_BUCKET") or DEFAULT_BUCKET
+        self._given_bucket = bucket
+        # read when the service is built, as before (single-tenant mode)
+        self._env_bucket = bucket or os.getenv("ADMIN_MEDIA_BUCKET") or DEFAULT_BUCKET
         self.max_bytes = _env_int("ADMIN_MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD_BYTES)
         self._client_factory = client_factory
         self._cleanup_queue = cleanup_queue
+
+    @property
+    def bucket(self) -> str:
+        """The storage bucket. Single-tenant mode: the value read when the service was built (as before).
+        Multi-tenant mode: the bucket given to the constructor, else the current tenant's ADMIN_MEDIA_BUCKET
+        setting (or the default), read on each use: admin services are built once and serve every tenant."""
+        from app.config.helper import _env_mode, get_env_or_tenant_setting
+        if self._given_bucket or _env_mode():
+            return self._env_bucket
+        return get_env_or_tenant_setting("ADMIN_MEDIA_BUCKET") or DEFAULT_BUCKET
 
     def _storage(self):
         return self._client_factory().storage.from_(self.bucket)

@@ -7,7 +7,7 @@ from soupsieve.util import lower
 
 from app.config.config import esim_hub_service_instance, send_email, generate_qr_code, get_email_template
 from app.config.db import UserBundleType, OrderStatusEnum, PaymentTypeEnum, PromotionRuleAction, ConfigKeysEnum
-from app.config.helper import get_config
+from app.config.helper import get_config, get_env_or_tenant_setting
 from app.config.notification_types import send_buy_bundle_notification, send_buy_topup_notification
 from app.config.push_notification_manager import fcm_service
 from app.config.utils import truncate_two_decimals_decimal
@@ -69,7 +69,7 @@ class BundleService:
         rate = self.__currency_service.get_rate_by_currency(currency_name)
 
         tags_id = [bundle_country.id for bundle_country in bundle.countries]
-        if locale != os.getenv("DEFAULT_LOCALE", "en"):
+        if locale != get_env_or_tenant_setting("DEFAULT_LOCALE", "en"):
             country_tags = self.__tag_repo.select_procedure(function_name="get_translated_tag_by_tag_id_list",
                                                             where={"tag_ids": tags_id,
                                                                    "locale_param": locale})
@@ -368,10 +368,10 @@ class BundleService:
     def __send_purchase_admin_email(self, user: UsersCopyModel, user_order: UserOrderModel, bundle: BundleDTO,
                                     payment_type: str):
         try:
-            send_notification = os.getenv("SEND_ESIM_PURCHASE_NOTIFICATION", "false").lower() in ("true", "1", "yes")
+            send_notification = get_env_or_tenant_setting("SEND_ESIM_PURCHASE_NOTIFICATION", "false").lower() in ("true", "1", "yes")
             if not send_notification:
                 return
-            system_currency = os.getenv("SYSTEM_CURRENCY", "USD")
+            system_currency = get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD")
             rate = self.__currency_service.get_currency_rate(from_currency=user_order.currency,
                                                              to_currency=system_currency)
             amount_cents = user_order.modified_amount if user_order.modified_amount else user_order.amount
@@ -393,7 +393,7 @@ class BundleService:
                 "transaction_datetime": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
                 "bundle_name": bundle.bundle_name,
                 "destination": destination,
-                "reseller_name": get_config("RESELLER_NAME", os.getenv("MERCHANT_DISPLAY_NAME", "-")),
+                "reseller_name": get_config("RESELLER_NAME", get_env_or_tenant_setting("MERCHANT_DISPLAY_NAME", "-")),
                 "user_name": user_name,
                 "user_email": metadata.get("email", user.email),
                 "currency": currency,
@@ -421,7 +421,7 @@ class BundleService:
             msisdn = get_config("WHATSAPP_NUMBER", "")
             if msisdn and msisdn != "":
                 msisdn = msisdn.replace("+", "").replace("-", "").replace(" ", "")
-            currency = user.metadata.get("currency", os.getenv("DEFAULT_CURRENCY", "USD"))
+            currency = user.metadata.get("currency", get_env_or_tenant_setting("DEFAULT_CURRENCY", "USD"))
             rate = self.__currency_service.get_currency_rate(from_currency="USD", to_currency=currency)
             coverage = self.__get_coverage(user_profile=user_profile, bundle=bundle)
             display_email = user.metadata.get("display_email", None)

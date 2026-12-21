@@ -9,6 +9,7 @@ from app.schemas.home import BundleDTO
 from app.schemas.promotion import PromotionValidationRequest, PromotionHistoryDto
 from app.schemas.response import Response
 from app.services.promotion_service import PromotionService
+from app.config.helper import import_time_env, tenant_setting_if_missing
 
 router = APIRouter()
 promotion_service = PromotionService()
@@ -18,9 +19,10 @@ promotion_service = PromotionService()
              dependencies=[Depends(bearer_token), Depends(device_token)])
 async def check_promotion_validation(user: Annotated[UserModel, Depends(bearer_token)],
                                      promotion_validation_request: PromotionValidationRequest,
-                                     x_currency: str = Header(os.getenv("DEFAULT_CURRENCY")),
+                                     x_currency: str = Header(import_time_env("DEFAULT_CURRENCY")),
                                      x_device_id: str = Header(None),
                                      accept_language: str = Header("en")) -> Response[BundleDTO]:
+    x_currency = tenant_setting_if_missing(x_currency, "DEFAULT_CURRENCY")
     return await promotion_service.validate_promotion_code(promotion_validation_request, x_currency, user.id,
                                                            device_id=x_device_id, locale=accept_language)
 

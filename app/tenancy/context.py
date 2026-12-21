@@ -29,6 +29,12 @@ def current_tenant() -> TenantConfig:
     return default
 
 
+def current_tenant_or_none() -> Optional[TenantConfig]:
+    """The tenant explicitly set for this request/job (e.g. by the middleware from the /t/{guid}/ path prefix),
+    or None. Unlike current_tenant() it never falls back to the env tenant."""
+    return _tenant_context.get()
+
+
 @contextmanager
 def tenant_scope(tenant: TenantConfig) -> Iterator[TenantConfig]:
     """Run a block for `tenant` (callbacks, scheduled jobs looping over tenants), then restore the previous one."""

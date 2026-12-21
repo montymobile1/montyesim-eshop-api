@@ -206,11 +206,11 @@ class AppService:
         if app_cache_key:
             response.append(GlobalConfiguration(key="CATALOG.BUNDLES_CACHE_VERSION", value=app_cache_key.value))
         response.append(
-            GlobalConfiguration(key="whatsapp_number".upper(), value=os.getenv("WHATSAPP_NUMBER", "961123123")))
+            GlobalConfiguration(key="whatsapp_number".upper(), value=get_env_or_tenant_setting("WHATSAPP_NUMBER", "961123123")))
         response.append(GlobalConfiguration(key="supabase_base_url".upper(), value=get_env_or_tenant_setting("SUPABASE_URL")))
         response.append(
             GlobalConfiguration(key="supabase_base_anon_key".upper(), value=get_env_or_tenant_optional_secret("SUPABASE_ANON_KEY") or ""))
-        response.append(GlobalConfiguration(key="default_currency", value=os.getenv("DEFAULT_CURRENCY", "EUR")))
+        response.append(GlobalConfiguration(key="default_currency", value=get_env_or_tenant_setting("DEFAULT_CURRENCY", "EUR")))
         return ResponseHelper.success_data_response(response, len(response))
 
     async def __get_location(self, ip: str):

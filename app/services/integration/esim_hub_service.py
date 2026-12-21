@@ -5,7 +5,7 @@ import httpx
 from loguru import logger
 
 from app.config.api import EsimHubEndpoint
-from app.config.helper import get_secret
+from app.config.helper import EnvDefault, get_secret
 from app.exceptions import EsimHubException
 from app.models.user import UsersCopyModel
 from app.schemas.app import ExchangeRate
@@ -14,6 +14,10 @@ from app.schemas.dto_mapper import DtoMapper
 from app.schemas.esim_hub import EsimHubOrderResponse, GlobalConfigurationResponse, ContentResponse
 from app.schemas.home import RegionDTO, CountryDTO, BundleDTO, AllBundleResponse
 from app.services.integration.esim_hub_outcome import HubCallOutcome, HubFailureKind
+
+# Defaults that used to be os.getenv(...) in the signatures below (read at import): see EnvDefault.
+_DEFAULT_CURRENCY_ARG = EnvDefault("DEFAULT_CURRENCY")
+_DEFAULT_CURRENCY_EUR_ARG = EnvDefault("DEFAULT_CURRENCY", "EUR")
 
 
 # Request headers holding credentials, masked in logs.
@@ -103,7 +107,8 @@ class EsimHubService:
         return countries
 
     async def get_all_bundles(self, page_index: int = 1, page_size: int = 100,
-                              currency_code=os.getenv("DEFAULT_CURRENCY")) -> AllBundleResponse:
+                              currency_code=_DEFAULT_CURRENCY_ARG) -> AllBundleResponse:
+        currency_code = _DEFAULT_CURRENCY_ARG.resolve(currency_code)
         params = {
             "pageIndex": page_index,
             "pageSize": page_size,
@@ -121,8 +126,9 @@ class EsimHubService:
                 continue
         return AllBundleResponse(total_rows=response["data"]["totalRows"], bundles=bundles)
 
-    async def get_bundles_by_category(self, category: str, currency_code: str = os.getenv("DEFAULT_CURRENCY")) -> List[
+    async def get_bundles_by_category(self, category: str, currency_code: str = _DEFAULT_CURRENCY_ARG) -> List[
         BundleDTO]:
+        currency_code = _DEFAULT_CURRENCY_ARG.resolve(currency_code)
         params = {
             "CategoryTags": category,
             "CurrencyCode": currency_code,
@@ -143,8 +149,9 @@ class EsimHubService:
                 continue
         return bundles
 
-    async def get_bundles_by_zone(self, zone: str, currency_code: str = os.getenv("DEFAULT_CURRENCY")) -> List[
+    async def get_bundles_by_zone(self, zone: str, currency_code: str = _DEFAULT_CURRENCY_ARG) -> List[
         BundleDTO]:
+        currency_code = _DEFAULT_CURRENCY_ARG.resolve(currency_code)
         params = {
             "ZoneGuids": zone,
             "CurrencyCode": currency_code,
@@ -275,8 +282,9 @@ class EsimHubService:
             outcome.mark(HubFailureKind.AMBIGUOUS, f"the Hub {what} response has no success flag")
 
     async def get_bundles_by_country(self, country_codes: List[str],
-                                     currency_code: str = os.getenv("DEFAULT_CURRENCY", "EUR")) -> \
+                                     currency_code: str = _DEFAULT_CURRENCY_EUR_ARG) -> \
             List[BundleDTO]:
+        currency_code = _DEFAULT_CURRENCY_EUR_ARG.resolve(currency_code)
         params = {
             "CountryGuids": country_codes,
             "CurrencyCode": currency_code,
@@ -297,8 +305,9 @@ class EsimHubService:
                 continue
         return bundles
 
-    async def get_topup_related_bundles(self, order_id: str, currency_code: str = os.getenv("DEFAULT_CURRENCY")) -> \
+    async def get_topup_related_bundles(self, order_id: str, currency_code: str = _DEFAULT_CURRENCY_ARG) -> \
             List[BundleDTO]:
+        currency_code = _DEFAULT_CURRENCY_ARG.resolve(currency_code)
         params = {
             "orderId": order_id,
             "CurrencyCode": currency_code,
@@ -320,7 +329,8 @@ class EsimHubService:
         return bundles
 
     async def get_bundle_by_id(self, bundle_id: str,
-                               currency_code: str = os.getenv("DEFAULT_CURRENCY")) -> BundleDTO | None:
+                               currency_code: str = _DEFAULT_CURRENCY_ARG) -> BundleDTO | None:
+        currency_code = _DEFAULT_CURRENCY_ARG.resolve(currency_code)
         params = {
             "RecordGuid": bundle_id,
             "CurrencyCode": currency_code

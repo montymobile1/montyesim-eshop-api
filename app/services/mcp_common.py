@@ -20,11 +20,12 @@ from app.exceptions import CustomException
 from app.models.user import UserModel
 from app.schemas.bundle import CountryRequestDto, RegionRequestDto, RelatedSearchRequestDto
 from app.schemas.mcp import McpRelatedSearchRequest
+from app.config.helper import get_env_or_tenant_setting
 
 
 def system_currency() -> str:
     """The single currency MCP settles in, using the project-wide convention."""
-    return os.getenv("SYSTEM_CURRENCY", "USD")
+    return get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD")
 
 
 def effective_currency(x_currency: Optional[str]) -> str:

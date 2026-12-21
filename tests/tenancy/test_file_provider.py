@@ -15,10 +15,9 @@ EXAMPLE = Path(__file__).resolve().parents[2] / "config" / "tenants.example.json
 
 TENANTS = {"tenants": [
     {"guid": "g-a", "status": "live", "settings_version": 2, "db_version": 3,
-     "hosts": ["API.A.example.com", "localhost:8000"],
      "settings": {"SUPABASE_URL": "https://a.example", "FLAG": True, "N": 5},
      "secrets": {"SUPABASE_KEY": "key-a-secret", "RESELLER_ID": "res-a"}},
-    {"guid": "g-b", "status": "Suspended", "hosts": ["api.b.example.com"],
+    {"guid": "g-b", "status": "Suspended",
      "secrets": {"RESELLER_ID": "res-b"}},
     {"guid": "g-c", "status": "draft"},
 ]}
@@ -46,23 +45,11 @@ def test_reads_tenants(tmp_path):
     assert a.setting("SUPABASE_URL") == "https://a.example"
     assert a.setting("FLAG") == "true" and a.setting("N") == "5"
     assert a.secret("SUPABASE_KEY") == "key-a-secret"
-    assert a.hosts == ("api.a.example.com", "localhost:8000")
     assert provider.get("g-b").status == TenantStatus.SUSPENDED
     assert provider.get("nope") is None and provider.get("") is None
     assert [t.guid for t in provider.list_live()] == ["g-a"]
     assert provider.default_tenant() is None
 
-
-def test_get_by_host_ignores_case_and_port(tmp_path):
-    provider = FileTenantProvider(write(tmp_path, TENANTS))
-    assert provider.get_by_host("api.a.example.com").guid == "g-a"
-    assert provider.get_by_host("API.A.EXAMPLE.COM").guid == "g-a"
-    assert provider.get_by_host("api.a.example.com:443").guid == "g-a"
-    assert provider.get_by_host("api.a.example.com.").guid == "g-a"
-    assert provider.get_by_host("localhost:8000").guid == "g-a"
-    assert provider.get_by_host("localhost:9000") is None  # the configured host names a port
-    assert provider.get_by_host("other.example.com") is None
-    assert provider.get_by_host("") is None
 
 
 def test_get_by_reseller_id(tmp_path):
@@ -84,7 +71,6 @@ def test_missing_file_names_the_file(tmp_path):
     ('[]', "expected an object"),
     ('{"tenants": [{"status": "live"}]}', "guid"),
     ('{"tenants": [{"guid": "x", "status": "paused", "secrets": {"K": "super-secret-value"}}]}', "status"),
-    ('{"tenants": [{"guid": "x", "hosts": "a.com"}]}', "hosts"),
     ('{"tenants": [{"guid": "x", "settings": {"A": {"b": 1}}}]}', "settings.A"),
     ('{"tenants": [{"guid": "x"}, {"guid": "x"}]}', "more than once"),
     ('{"tenants": [{"guid": "x", "settings_version": "v2"}]}', "integers"),

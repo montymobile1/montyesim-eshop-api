@@ -5,12 +5,29 @@ from loguru import logger
 
 from app.config.config import esim_hub_service_instance
 from app.config.db import ConfigKeysEnum
-from app.config.helper import get_config
+from app.config.helper import get_config, get_env_or_tenant_setting
 from app.schemas.home import HomeResponseDto, BundleDTO
 from app.schemas.response import Response, ResponseHelper
 from app.services.cache_service import CacheService
 from app.services.currency_service import CurrencyService
 from app.services.grouping_service import GroupingService
+
+#: Bundles covering at least this many countries are "global" bundles (GLOBAL_COUNTRIES_COUNT).
+DEFAULT_GLOBAL_COUNTRIES_COUNT = 50
+
+
+def global_countries_count() -> int:
+    """GLOBAL_COUNTRIES_COUNT as a number (per client in multi-tenant mode). Not set, empty or not a whole
+    number: 50. Values from the environment or a tenant are text, so they must be converted before comparing
+    with a count (comparing a number with text raised a TypeError on the land-bundles route)."""
+    raw = get_env_or_tenant_setting("GLOBAL_COUNTRIES_COUNT")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_GLOBAL_COUNTRIES_COUNT
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        logger.warning("GLOBAL_COUNTRIES_COUNT is not a whole number; using the default 50")
+        return DEFAULT_GLOBAL_COUNTRIES_COUNT
 
 
 class HomeService:
@@ -27,7 +44,7 @@ class HomeService:
         all_global_bundles = await self.__get_bundles_by_category("GLOBAL")
         global_bundles = []
         for bundle in all_global_bundles:
-            if len(bundle.countries) >= os.getenv("GLOBAL_COUNTRIES_COUNT", 50):
+            if len(bundle.countries) >= global_countries_count():
                 global_bundles.append(bundle)
 
         home_response = {
@@ -60,7 +77,7 @@ class HomeService:
         if len(all_global_bundles) > 0:
             all_global_bundles.sort(key=lambda bundle: bundle.price or 0, reverse=False)
         global_bundles = [bundle for bundle in all_global_bundles
-                          if len(bundle.countries) >= int(os.getenv("GLOBAL_COUNTRIES_COUNT", 50))]
+                          if len(bundle.countries) >= global_countries_count()]
 
         home_response = {
             "countries": all_countries,
@@ -96,7 +113,7 @@ class HomeService:
         all_global_bundles.sort(key=lambda bundle: bundle.price or 0, reverse=False)
         global_bundles = []
         for bundle in all_global_bundles:
-            if len(bundle.countries) >= os.getenv("GLOBAL_COUNTRIES_COUNT", 50):
+            if len(bundle.countries) >= global_countries_count():
                 global_bundles.append(bundle)
         global_bundles = await self.__grouping_service.get_global_bundle(rate=rate, currency_name=currency,
                                                                          locale=locale)

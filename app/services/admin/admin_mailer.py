@@ -16,8 +16,11 @@ TEMPLATES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.
 
 
 def smtp_configured() -> bool:
-    """The API mailer is used only when the SMTP account is set (config.py has placeholder defaults)."""
-    return bool((os.getenv("SMTP_USERNAME") or "").strip() and (os.getenv("SMTP_PASSWORD") or "").strip())
+    """The API mailer is used only when the SMTP account is set (config.py has placeholder defaults).
+    Single-tenant mode: SMTP_USERNAME and SMTP_PASSWORD in the environment (as before); multi-tenant mode: the
+    current tenant's SMTP secrets (config.smtp_account_configured)."""
+    from app.config.config import smtp_account_configured
+    return smtp_account_configured()
 
 
 def brand() -> Dict[str, str]:
@@ -29,17 +32,23 @@ def brand() -> Dict[str, str]:
             value = get_config(key, None)
         except Exception:
             value = None
-        return str(value or os.getenv(key) or default)
+        from app.config.helper import get_env_or_tenant_setting
+        return str(value or get_env_or_tenant_setting(key) or default)
     return {"base_url": setting("BASE_URL", "").rstrip("/"),
             "esim_name": setting("ESIM_NAME", "Monty eSIM")}
 
 
 def render(template_name: str, data: Dict[str, Any]) -> Optional[str]:
     """Like ``config.get_email_template`` (same folder setting) but an empty setting falls back to the
-    templates of this checkout. Jinja auto-escaping is on: every value is HTML-escaped when rendered."""
-    from jinja2 import Environment, FileSystemLoader, select_autoescape
+    templates of this checkout. Jinja auto-escaping is on: every value is HTML-escaped when rendered.
+    Multi-tenant mode: the current tenant's own copy of the template (EMAIL_TEMPLATE_<NAME> secret, see
+    config.tenant_email_template_source) comes first; single-tenant mode: that loader finds nothing (None) and
+    the file is used, as before."""
+    from jinja2 import ChoiceLoader, Environment, FileSystemLoader, FunctionLoader, select_autoescape
+    from app.config.config import tenant_email_template_source
     folder = (os.getenv("EMAIL_TEMPLATES_PATH") or "").strip() or TEMPLATES_DIR
-    environment = Environment(loader=FileSystemLoader(folder),
+    loader = ChoiceLoader([FunctionLoader(tenant_email_template_source), FileSystemLoader(folder)])
+    environment = Environment(loader=loader,
                               autoescape=select_autoescape(enabled_extensions=("htm", "html"), default=True))
     return environment.get_template(template_name).render(data=data)
 

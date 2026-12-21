@@ -52,6 +52,55 @@ def get_env_or_tenant_optional_secret(key: str) -> Optional[str]:
     return get_optional_tenant_secret(key)
 
 
+def import_time_env(key: str, default: Optional[str] = None) -> Optional[str]:
+    """Default of a FastAPI Header/Query parameter, evaluated when the route module is imported.
+
+    Single-tenant mode: os.getenv(key, default), exactly the value the route used before (and that the OpenAPI
+    document shows). Multi-tenant mode: None, so the route can tell that the client sent nothing and use
+    tenant_setting_if_missing(...) to take the current tenant's value per request. Only call it from route
+    modules, which are imported after app.config.config has loaded the .env file.
+    """
+    return os.getenv(key, default) if _env_mode() else None
+
+
+def tenant_setting_if_missing(value, key: str, default: Optional[str] = None):
+    """Single-tenant mode: value, unchanged. Multi-tenant mode: value, or when it is None (a parameter the
+    client did not send, see import_time_env) the current tenant's setting `key` (or default)."""
+    if value is not None or _env_mode():
+        return value
+    return get_env_or_tenant_setting(key, default)
+
+
+class EnvDefault:
+    """Marker for a function default argument that used to be os.getenv(key, default) (read at import).
+
+    def f(currency: str = DEFAULT_CURRENCY_ARG):   # DEFAULT_CURRENCY_ARG = EnvDefault("DEFAULT_CURRENCY")
+        currency = DEFAULT_CURRENCY_ARG.resolve(currency)
+
+    The environment is still read when the module is imported (the same moment as before) and that value is
+    used in single-tenant mode, so nothing changes there. Multi-tenant mode: the current tenant's setting, read
+    when the function runs. A value passed by the caller is always kept.
+    """
+    __slots__ = ("key", "default", "env_value")
+
+    def __init__(self, key: str, default: Optional[str] = None):
+        self.key = key
+        self.default = default
+        self.env_value = os.getenv(key, default)
+
+    def get(self) -> Optional[str]:
+        if _env_mode():
+            return self.env_value
+        from app.tenancy import get_tenant_setting
+        return get_tenant_setting(self.key, self.default)
+
+    def resolve(self, value):
+        return self.get() if value is self else value
+
+    def __repr__(self) -> str:
+        return f"EnvDefault({self.key!r})"
+
+
 def get_secret(key: str) -> str:
     """A secret, from the environment only (single-tenant mode) or the current tenant's secrets (multi-tenant
     mode). Never written to app_config, never logged."""

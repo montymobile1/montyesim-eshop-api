@@ -36,8 +36,6 @@ class TwoTenantProvider:
     def get(self, guid):
         return self.tenants.get(guid)
 
-    def get_by_host(self, host):
-        return None
 
     def get_by_reseller_id(self, reseller_id):
         return None

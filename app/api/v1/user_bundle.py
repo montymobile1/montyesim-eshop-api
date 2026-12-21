@@ -15,6 +15,7 @@ from app.schemas.home import BundleDTO
 from app.schemas.response import Response
 from app.services.user_service import UserBundleService
 from app.config.constants import ErrorMessages
+from app.config.helper import import_time_env, tenant_setting_if_missing
 
 router = APIRouter()
 
@@ -36,8 +37,9 @@ async def consumption(iccid: str, user: Annotated[UserModel, Depends(bearer_toke
              dependencies=[Depends(bearer_token_anonymous), Depends(device_token)])
 async def assign(assign_request: AssignRequest, request: Request,
                  user: Annotated[UserModel, Depends(bearer_token_anonymous)],
-                 x_device_id: str = Header(None), x_currency: str = Header(os.getenv("DEFAULT_CURRENCY")),
+                 x_device_id: str = Header(None), x_currency: str = Header(import_time_env("DEFAULT_CURRENCY")),
                  accept_language: str = Header("en")):
+    x_currency = tenant_setting_if_missing(x_currency, "DEFAULT_CURRENCY")
     return await service.assign(user, x_device_id, assign_request, x_currency, accept_language, request)
 
 
@@ -51,9 +53,10 @@ async def verify_order_otp(request: VerifyOtpRequestDto, user: Annotated[UserMod
              dependencies=[Depends(bearer_token), Depends(device_token)])
 async def assign_top_up(assign_top_up_request: AssignTopUpRequest, request: Request,
                         user: Annotated[UserModel, Depends(bearer_token)],
-                        x_currency: str = Header(os.getenv("DEFAULT_CURRENCY")),
+                        x_currency: str = Header(import_time_env("DEFAULT_CURRENCY")),
                         accept_language: str = Header("en"),
                         x_device_id: str = Header(None)):
+    x_currency = tenant_setting_if_missing(x_currency, "DEFAULT_CURRENCY")
     return await service.assign_top_up(user=user, assign_top_up_request=assign_top_up_request, device_id=x_device_id,
                                        request=request, x_currency=x_currency, locale=accept_language)
 
@@ -68,8 +71,9 @@ async def cancel_order(id: str, user: Annotated[UserModel, Depends(bearer_token_
             dependencies=[Depends(bearer_token), Depends(device_token)])
 async def get_order_details(user: Annotated[UserModel, Depends(bearer_token)],
                             x_device_id: str = Header(None),
-                            x_currency: str = Header(os.getenv("DEFAULT_CURRENCY")), accept_language: str = Header("en")
+                            x_currency: str = Header(import_time_env("DEFAULT_CURRENCY")), accept_language: str = Header("en")
                             ):
+    x_currency = tenant_setting_if_missing(x_currency, "DEFAULT_CURRENCY")
     return await service.get_user_esims(user, x_currency, accept_language)
 
 
@@ -77,8 +81,9 @@ async def get_order_details(user: Annotated[UserModel, Depends(bearer_token)],
             dependencies=[Depends(bearer_token), Depends(device_token)])
 async def get_order_details(iccid: str, user: Annotated[UserModel, Depends(bearer_token)],
                             x_device_id: str = Header(None),
-                            x_currency: str = Header(os.getenv("DEFAULT_CURRENCY")),
+                            x_currency: str = Header(import_time_env("DEFAULT_CURRENCY")),
                             accept_language: str = Header("en")):
+    x_currency = tenant_setting_if_missing(x_currency, "DEFAULT_CURRENCY")
     return await service.get_user_esim(iccid=iccid, user=user, x_currency=x_currency, accept_language=accept_language)
 
 
@@ -86,7 +91,8 @@ async def get_order_details(iccid: str, user: Annotated[UserModel, Depends(beare
             dependencies=[Depends(bearer_token_anonymous), Depends(device_token)])
 async def get_order_details(order_id: str, user: Annotated[UserModel, Depends(bearer_token_anonymous)],
                             x_device_id: str = Header(None),
-                            x_currency: str = Header(os.getenv("DEFAULT_CURRENCY"))):
+                            x_currency: str = Header(import_time_env("DEFAULT_CURRENCY"))):
+    x_currency = tenant_setting_if_missing(x_currency, "DEFAULT_CURRENCY")
     return await service.get_user_esim_by_order_id(order_id=order_id, user=user, x_currency=x_currency)
 
 
@@ -128,8 +134,9 @@ async def update_bundle_label(iccid: str, bundle_label_request: UpdateBundleLabe
             dependencies=[Depends(bearer_token), Depends(device_token)])
 async def get_related_topup(bundle_code: str, iccid: str, user: Annotated[UserModel, Depends(bearer_token)]
                             , x_device_id: str = Header(None),
-                            x_currency: str = Header(os.getenv("DEFAULT_CURRENCY")),
+                            x_currency: str = Header(import_time_env("DEFAULT_CURRENCY")),
                             accept_language: str = Header("en")) -> Response[List[BundleDTO]]:
+    x_currency = tenant_setting_if_missing(x_currency, "DEFAULT_CURRENCY")
     return await service.get_topup_related_bundle(bundle_code=bundle_code, iccid=iccid, user=user,
                                                   accept_language=accept_language, currency_code=x_currency)
 
@@ -140,10 +147,11 @@ async def get_order_history(user: Annotated[UserModel, Depends(bearer_token)],
                             page_index: int = Query(1, description="Page Index"),
                             page_size: int = Query(10, description="Page Size"),
                             x_device_id: str = Header(None),
-                            x_currency: str = Header(os.getenv("DEFAULT_CURRENCY")),
+                            x_currency: str = Header(import_time_env("DEFAULT_CURRENCY")),
                             accept_language: str = Header("en"), ) -> Response[
     List[UserOrderHistoryResponse]]:
     # Pass the requested locale through to the service so bundle names can be translated
+    x_currency = tenant_setting_if_missing(x_currency, "DEFAULT_CURRENCY")
     return await service.get_order_history(user_id=user.id, page_index=page_index, page_size=page_size,
                                            x_currency=x_currency, accept_language=accept_language)
 
@@ -151,9 +159,10 @@ async def get_order_history(user: Annotated[UserModel, Depends(bearer_token)],
 @router.get("/order-history/{order_id}", response_model=Response[UserOrderHistoryResponse],
             dependencies=[Depends(bearer_token), Depends(device_token)])
 async def get_order_history_by_id(user: Annotated[UserModel, Depends(bearer_token)], order_id: str,
-                                  x_currency: str = Header(os.getenv("DEFAULT_CURRENCY")),
+                                  x_currency: str = Header(import_time_env("DEFAULT_CURRENCY")),
                                   x_device_id: str = Header(None)) -> Response[
     UserOrderHistoryResponse]:
+    x_currency = tenant_setting_if_missing(x_currency, "DEFAULT_CURRENCY")
     return await service.get_order_history_by_id(order_id=order_id, user_id=user.id, x_currency=x_currency)
 
 

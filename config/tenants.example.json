@@ -5,7 +5,6 @@
       "status": "live",
       "settings_version": 1,
       "db_version": 1,
-      "hosts": ["api.tenant-a.example.com", "localhost:8000"],
       "settings": {
         "SUPABASE_URL": "https://tenant-a-fake.supabase.co",
         "STRIPE_PUBLIC_KEY": "pk_test_fake_tenant_a"
@@ -22,7 +21,6 @@
       "status": "suspended",
       "settings_version": 1,
       "db_version": 1,
-      "hosts": ["api.tenant-b.example.com"],
       "settings": {
         "SUPABASE_URL": "https://tenant-b-fake.supabase.co",
         "STRIPE_PUBLIC_KEY": "pk_test_fake_tenant_b"

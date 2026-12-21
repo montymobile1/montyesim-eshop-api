@@ -23,7 +23,9 @@ _TRUTHY = ("true", "1", "yes", "on")
 
 
 def _flag(env_name: str) -> bool:
-    return (os.getenv(env_name) or "").strip().lower() in _TRUTHY
+    # Multi-tenant mode: the current tenant's setting of the same name (os.getenv in single-tenant mode).
+    from app.config.helper import get_env_or_tenant_setting
+    return (get_env_or_tenant_setting(env_name) or "").strip().lower() in _TRUTHY
 
 
 def mcp_purchase_enabled() -> bool:

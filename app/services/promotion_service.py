@@ -6,7 +6,7 @@ from soupsieve.util import lower
 
 from app.config.constants import UserWalletTransactionSource, ErrorMessages
 from app.config.db import PromotionRuleAction, Beneficiary, PromotionRuleEvent, ConfigKeysEnum, PromotionStatusEnum
-from app.config.helper import get_config
+from app.config.helper import get_config, get_env_or_tenant_setting
 from app.config.i18n import I18n
 from app.config.utils import truncate_two_decimals_decimal
 from app.exceptions import CustomException
@@ -37,7 +37,7 @@ class PromotionService:
         self.__user_profile_repo = UserProfileRepo()
 
     async def history(self, user_id: str, x_currency: str) -> Response[List[PromotionHistoryDto]]:
-        rate = self.__currency_service.get_currency_rate(from_currency=os.getenv("SYSTEM_CURRENCY", "USD"),
+        rate = self.__currency_service.get_currency_rate(from_currency=get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD"),
                                                          to_currency=x_currency)
         transactions = self.__user_wallet_service.get_wallet_transactions(user_id=user_id)
         history = []
@@ -443,9 +443,9 @@ class PromotionService:
         code = user_order.promo_code or user_order.referral_code
         order_id = user_order.id
         paid_amount = user_order.modified_amount / 100
-        if user_order.currency != os.getenv("SYSTEM_CURRENCY", "USD"):
+        if user_order.currency != get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD"):
             rate = self.__currency_service.get_currency_rate(from_currency=user_order.currency,
-                                                             to_currency=os.getenv("SYSTEM_CURRENCY", "USD"))
+                                                             to_currency=get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD"))
             paid_amount = paid_amount * rate
         is_referral = self.is_referral_code(code)
         referrer_user = self.__user_repo.get_first_by(where={},

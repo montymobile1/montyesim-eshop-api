@@ -30,6 +30,7 @@ from loguru import logger
 from app.config.config import esim_hub_service_instance
 from app.config.constants import ErrorMessages
 from app.config.db import PaymentTypeEnum
+from app.config.helper import get_env_or_tenant_setting
 from app.config.mcp_constants import (
     DEFAULT_CARD_SESSION_EXPIRY_MINUTES,
     MAX_CARD_SESSION_EXPIRY_MINUTES,
@@ -313,7 +314,7 @@ class McpCardCheckoutService:
         A blank or relative value must never reach the payment provider, and https is
         required outside localhost.
         """
-        raw = (os.getenv(env_name) or "").strip()
+        raw = (get_env_or_tenant_setting(env_name) or "").strip()
         if not raw:
             raise CustomException(code=503, name=McpErrorMessages.MCP_CARD_CONFIG_INVALID,
                                   details=f"{env_name} is not configured")
@@ -330,7 +331,8 @@ class McpCardCheckoutService:
     def __session_expires_at() -> int:
         """Absolute expiry as the unix timestamp the provider expects, clamped to its window."""
         try:
-            minutes = int(os.getenv(MCP_CARD_SESSION_EXPIRY_MINUTES_ENV, DEFAULT_CARD_SESSION_EXPIRY_MINUTES))
+            minutes = int(get_env_or_tenant_setting(MCP_CARD_SESSION_EXPIRY_MINUTES_ENV,
+                                                    DEFAULT_CARD_SESSION_EXPIRY_MINUTES))
         except (TypeError, ValueError):
             minutes = DEFAULT_CARD_SESSION_EXPIRY_MINUTES
         minutes = max(MIN_CARD_SESSION_EXPIRY_MINUTES, min(MAX_CARD_SESSION_EXPIRY_MINUTES, minutes))

@@ -12,8 +12,7 @@ from app.tenancy import (TENANT_METADATA_KEY, EnvTenantProvider, NoTenantError, 
                          tenant_payment_metadata, tenant_scope)
 
 TENANT_A = TenantConfig(guid="tenant-a", settings={"SUPABASE_URL": "https://a.supabase.co"},
-                        secrets={"STRIPE_SECRET_KEY": "sk_a", "RESELLER_ID": "reseller-a"},
-                        hosts=("API.A.example",))
+                        secrets={"STRIPE_SECRET_KEY": "sk_a", "RESELLER_ID": "reseller-a"})
 TENANT_B = TenantConfig(guid="tenant-b", settings={"SUPABASE_URL": "https://b.supabase.co"},
                         secrets={"STRIPE_SECRET_KEY": "sk_b", "RESELLER_ID": "reseller-b"},
                         status=TenantStatus.SUSPENDED)
@@ -27,9 +26,6 @@ class TwoTenantProvider:
 
     def get(self, guid):
         return self.tenants.get(guid)
-
-    def get_by_host(self, host):
-        return next((t for t in self.tenants.values() if host.lower() in t.hosts), None)
 
     def get_by_reseller_id(self, reseller_id):
         return next((t for t in self.tenants.values() if t.reseller_id == reseller_id), None)
@@ -162,6 +158,5 @@ def test_bound_function_keeps_its_tenant_in_another_thread(two_tenants):
 
 def test_secrets_are_hidden_and_read_only():
     assert "sk_a" not in repr(TENANT_A)
-    assert TENANT_A.hosts == ("api.a.example",)
     with pytest.raises(TypeError):
         TENANT_A.secrets["STRIPE_SECRET_KEY"] = "changed"

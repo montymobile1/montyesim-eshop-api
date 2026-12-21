@@ -28,6 +28,7 @@ from app.schemas.admin.common import AdminPage, PageParams, AdminStatusPatch
 from app.schemas.admin.settings import VOUCHER_MAX_AMOUNT_KEY
 from app.schemas.admin.vouchers import (GENERATED_CODE_ALPHABET, GENERATED_CODE_LENGTH, MAX_VOUCHER_AMOUNT,
                                         AdminVoucherCreate)
+from app.config.helper import get_env_or_tenant_setting
 
 #: Attempts to insert a server-generated code before giving up (each conflict draws a new code). With
 #: 31^12 possible codes a single conflict is already extremely unlikely.
@@ -166,7 +167,7 @@ class VoucherAdminService:
             value = self.settings.value_of("DEFAULT_CURRENCY")
         except Exception:  # display only: never fail a voucher call on it
             value = None
-        return (str(value).strip() if value and str(value).strip() else None) or os.getenv("DEFAULT_CURRENCY")
+        return (str(value).strip() if value and str(value).strip() else None) or get_env_or_tenant_setting("DEFAULT_CURRENCY")
 
     @staticmethod
     def _shape(row: Dict[str, Any], users: Dict[str, Dict[str, Any]], currency: Optional[str] = None

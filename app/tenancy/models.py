@@ -45,14 +45,12 @@ class TenantConfig:
     status: TenantStatus = TenantStatus.LIVE
     settings_version: int = 0
     db_version: Optional[int] = None
-    hosts: tuple[str, ...] = ()
     settings: Mapping[str, str] = field(default_factory=dict)
     secrets: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         object.__setattr__(self, "settings", _frozen(self.settings))
         object.__setattr__(self, "secrets", _frozen(self.secrets))
-        object.__setattr__(self, "hosts", tuple(h.lower() for h in self.hosts))
 
     @property
     def is_live(self) -> bool:

@@ -14,6 +14,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Request, Response as HttpResponse
 
+from app.config.helper import import_time_env
 from app.dependencies.security import bearer_token, device_token
 from app.models.user import UserModel
 from app.schemas.mcp import McpAssignRequest, McpAssignResponse
@@ -33,7 +34,7 @@ card_service = McpCardCheckoutService()
 async def mcp_assign(assign_request: McpAssignRequest, request: Request, http_response: HttpResponse,
                      user: Annotated[UserModel, Depends(bearer_token)],
                      x_device_id: str = Header(None),
-                     x_currency: str = Header(os.getenv("SYSTEM_CURRENCY", "USD")),
+                     x_currency: str = Header(import_time_env("SYSTEM_CURRENCY", "USD")),
                      accept_language: str = Header("en"),
                      idempotency_key: str = Header(None, alias="Idempotency-Key")):
     """Buy one bundle from the caller's wallet through the existing purchase flow.
@@ -57,7 +58,7 @@ async def mcp_assign(assign_request: McpAssignRequest, request: Request, http_re
 async def mcp_card_checkout(checkout_request: McpCardCheckoutRequest,
                             user: Annotated[UserModel, Depends(bearer_token)],
                             x_device_id: str = Header(None),
-                            x_currency: str = Header(os.getenv("SYSTEM_CURRENCY", "USD")),
+                            x_currency: str = Header(import_time_env("SYSTEM_CURRENCY", "USD")),
                             accept_language: str = Header("en"),
                             idempotency_key: str = Header(None, alias="Idempotency-Key")):
     """Open a hosted payment page for one bundle and return the link.
@@ -74,7 +75,7 @@ async def mcp_card_checkout(checkout_request: McpCardCheckoutRequest,
 async def mcp_card_status(payment_reference: str,
                           user: Annotated[UserModel, Depends(bearer_token)],
                           x_device_id: str = Header(None),
-                          x_currency: str = Header(os.getenv("SYSTEM_CURRENCY", "USD")),
+                          x_currency: str = Header(import_time_env("SYSTEM_CURRENCY", "USD")),
                           accept_language: str = Header("en")):
     """Read what happened to one card payment. Read-only, and scoped to the caller."""
     return card_service.get_status(user=user, payment_reference=payment_reference)

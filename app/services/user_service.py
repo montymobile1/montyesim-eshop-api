@@ -14,7 +14,7 @@ from app.config.config import esim_hub_service_instance, generate_otp, dcb_servi
     link_aja_service_instance
 from app.config.constants import ErrorMessages, PaymentStatusEnum, UserWalletTransactionSource
 from app.config.db import DatabaseTables, PaymentTypeEnum, ConfigKeysEnum
-from app.config.helper import get_config, get_env_or_tenant_setting
+from app.config.helper import EnvDefault, get_config, get_env_or_tenant_setting
 from app.config.utils import create_payment_intent, create_payment_ephemeral, stripe_get_payment_details, \
     stripe_request_options, truncate_two_decimals_decimal
 from app.exceptions import BadRequestException, CustomException, OrderFulfilmentFailedException, \
@@ -39,6 +39,9 @@ from app.services.integration.link_aja import LinkAjaPaymentRequest, embed_order
 from app.services.promotion_service import PromotionService
 from app.services.task_executor import TaskExecutor
 from app.services.user_wallet_service import UserWalletService
+
+# Defaults that used to be os.getenv(...) in the signatures below (read at import): see EnvDefault.
+_DEFAULT_CURRENCY_ARG = EnvDefault("DEFAULT_CURRENCY")
 
 
 class UserBundleService:
@@ -484,8 +487,9 @@ class UserBundleService:
         return ResponseHelper.success_response()
 
     async def get_topup_related_bundle(self, bundle_code: str, iccid: str, user: UserModel, accept_language: str = "en",
-                                       currency_code: str = os.getenv("DEFAULT_CURRENCY")) -> Response[
+                                       currency_code: str = _DEFAULT_CURRENCY_ARG) -> Response[
         List[BundleDTO]]:
+        currency_code = _DEFAULT_CURRENCY_ARG.resolve(currency_code)
         logger.info(f"get_topup_related_bundle {bundle_code=} {iccid=} {user=}")
         profile = self.__user_profile_repo.get_first_by({"user_id": user.id, "iccid": iccid})
         if not profile:
@@ -533,7 +537,7 @@ class UserBundleService:
         bundle_data = BundleDTO.model_validate(profile_current_bundle.bundle_data)
         user_order: UserOrderModel = self.__user_order_repo.get_by_id(record_id=profile.user_order_id)
         translated_bundle = self.__bundle_translation_repo.get_first_by(where={"bundle_id": bundle_data.bundle_code,
-                                                                               "locale": os.getenv('DEFAULT_LANGUAGE',
+                                                                               "locale": get_env_or_tenant_setting('DEFAULT_LANGUAGE',
                                                                                                    'en')})
         if translated_bundle is not None:
             bundle_data = BundleDTO.model_validate(translated_bundle.data)
@@ -636,7 +640,7 @@ class UserBundleService:
 
         bundle = BundleDTO.model_validate_json(user_order.bundle_data)
 
-        default_currency = os.getenv("DEFAULT_CURRENCY", "USD")
+        default_currency = get_env_or_tenant_setting("DEFAULT_CURRENCY", "USD")
         usd_amount_units = ((
                                 user_order.modified_amount if user_order.modified_amount else user_order.amount) or 0) / 100
         converted_units = self.__currency_service.convert(from_currency="USD", to_currency=default_currency,
@@ -883,8 +887,9 @@ class UserBundleService:
     async def __handle_card_payment(self, user: UserModel, order: UserOrderModel, device_id: str,
                                     assign_request: AssignRequest | None, rule_id: str,
                                     request: Request, iccid: str = None,
-                                    x_currency: str = os.getenv("DEFAULT_CURRENCY")) -> Response:
+                                    x_currency: str = _DEFAULT_CURRENCY_ARG) -> Response:
         # Use Decimal throughout to avoid float rounding issues
+        x_currency = _DEFAULT_CURRENCY_ARG.resolve(x_currency)
         raw_rate = self.__currency_service.get_currency_rate("USD", to_currency=x_currency)
         rate = Decimal(str(raw_rate))
 
@@ -924,12 +929,12 @@ class UserBundleService:
         tax_excl = float(getattr(tax, "tax_amount_exclusive", 0) / 100)
         ephemeral = create_payment_ephemeral(payment_intent.customer)
         response = PaymentIntentResponse(publishable_key=get_env_or_tenant_setting("STRIPE_PUBLIC_KEY"),
-                                         merchant_identifier=os.getenv("MERCHANT_ID"),
+                                         merchant_identifier=get_env_or_tenant_setting("MERCHANT_ID"),
                                          payment_intent_client_secret=payment_intent.client_secret,
                                          customer_id=payment_intent.customer,
                                          customer_ephemeral_key_secret=ephemeral.secret,
                                          test_env=not payment_intent.livemode,
-                                         merchant_display_name=os.getenv("MERCHANT_DISPLAY_NAME"),
+                                         merchant_display_name=get_env_or_tenant_setting("MERCHANT_DISPLAY_NAME"),
                                          billing_country_code="GB",
                                          order_id=order.id,
                                          subtotal_price_display=f"{round(original_amount, 2)} {x_currency}",

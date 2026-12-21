@@ -11,6 +11,7 @@ from app.schemas.home import CurrencyDto
 from app.schemas.response import Response
 from app.services.app_service import AppService
 from app.services.currency_service import CurrencyService
+from app.config.helper import import_time_env, tenant_setting_if_missing
 
 service = AppService()
 currency_service = CurrencyService()
@@ -76,7 +77,8 @@ async def configurations(accept_language: str = Header("en")):
 
 @router.get("/banners", response_model=Response[List[BannerResponse]],
             dependencies=[Depends(device_token), Depends(platform_header)])
-def banners(accept_language: str = Header("en"), x_currency: str = Header(os.getenv("DEFAULT_CURRENCY")),
+def banners(accept_language: str = Header("en"), x_currency: str = Header(import_time_env("DEFAULT_CURRENCY")),
             x_platform: str = Header("web"),
             x_device_id: str = Header(None)):
+    x_currency = tenant_setting_if_missing(x_currency, "DEFAULT_CURRENCY")
     return service.banners(locale=accept_language, x_platform=x_platform)

@@ -1,16 +1,20 @@
 """Finds the tenant of each request and runs the request inside tenant_scope(tenant).
 
-Single-tenant mode (TENANT_PROVIDER=env, the default): the middleware does nothing at all, whatever headers
-the request carries. Today's frontends and apps are not affected.
+Single-tenant mode (TENANT_PROVIDER=env, the default): the middleware does nothing at all, whatever path or
+headers the request carries. Today's frontends, apps and callback URLs are not affected.
 
-Multi-tenant mode:
-  * the tenant GUID is read from the TENANT_HEADER header (default X-Tenant-Id);
-  * Live -> the request runs for that tenant; Suspended -> 403 tenant_suspended;
-    Draft / Archived / unknown -> 404 tenant_not_found; no header -> 400 tenant_required;
-  * optional (TENANT_HOST_CHECK_ENABLED=true): when the tenant has hosts, the request's Host must be one of
-    them, else 403 tenant_host_mismatch;
-  * callbacks (payment gateways, MM Hub), the health check and the API docs pass without a header: their
-    handlers find the tenant themselves (payment metadata, reseller ID).
+Multi-tenant mode, two ways to name the tenant:
+  * path prefix /t/{tenant_guid}/...  (callback URLs registered per client at Stripe, the eSIM Hub and LinkAja,
+    as shown in EM, e.g. /t/{guid}/api/v1/callback/payment-webhook or /t/{guid}/bi/applink/v1.0/debit/notify):
+    the prefix is removed before routing, so the normal route handles the request, inside that tenant;
+  * header TENANT_HEADER (default X-Tenant-Id): frontends and mobile apps.
+  When both are present they must name the same tenant, else 400 tenant_mismatch.
+
+Rules: Live -> the request runs for that tenant; Suspended -> 403 tenant_suspended, except callback paths
+(a payment already taken must still be completed); Draft / Archived / unknown -> 404 tenant_not_found;
+nothing names a tenant -> 400 tenant_required.
+Without a prefix and without a header, callbacks (old URLs: their handlers fall back to payment metadata or the
+MM Hub reseller ID), the health check and the API docs still pass.
 
 It is a plain ASGI middleware (not BaseHTTPMiddleware), so the context variable set here is seen by the
 route handler, including sync (def) handlers that FastAPI runs in its thread pool (anyio copies the context).
@@ -30,11 +34,14 @@ from app.schemas.response import ResponseHelper
 from app.tenancy import is_env_mode
 from app.tenancy.context import tenant_scope
 from app.tenancy.models import TenantConfig, TenantStatus
-from app.tenancy.providers import get_tenant_provider, normalize_host, strip_port
+from app.tenancy.providers import get_tenant_provider
 
 DEFAULT_TENANT_HEADER = "X-Tenant-Id"
 
-#: Exact paths that pass without a tenant header (health check, API docs, LinkAja's root-level notify).
+#: Callback URLs carry the tenant as the first path segments: /t/{tenant_guid}/<normal path>.
+TENANT_PATH_PREFIX = "/t/"
+
+#: Exact paths that pass without a tenant (health check, API docs, LinkAja's root-level notify).
 EXEMPT_PATHS = frozenset({
     "/api/v1",
     "/api/v1/",                              # health check (app/api/v1/health_check.py)
@@ -45,27 +52,39 @@ EXEMPT_PATHS = frozenset({
     "/bi/applink/v1.0/debit/notify",          # LinkAja notify (app/api/v1/callback.py, link_aja_notify_router)
 })
 
-#: Path prefixes that pass without a tenant header: every callback finds its tenant itself.
+#: Path prefixes that pass without a tenant: callbacks without the /t/{guid}/ prefix resolve it themselves.
 EXEMPT_PREFIXES = (
     "/api/v1/callback/",                     # Stripe, LinkAja, MM Hub (app/api/v1/callback.py)
 )
 
+#: Paths called by outside systems (payment gateways, MM Hub): served for a suspended tenant too.
+CALLBACK_PATHS = frozenset({"/bi/applink/v1.0/debit/notify"})
+CALLBACK_PREFIXES = ("/api/v1/callback/",)
+
 TENANT_REQUIRED = "tenant_required"
 TENANT_NOT_FOUND = "tenant_not_found"
 TENANT_SUSPENDED = "tenant_suspended"
-TENANT_HOST_MISMATCH = "tenant_host_mismatch"
+TENANT_MISMATCH = "tenant_mismatch"
 
 
 def tenant_header_name() -> str:
     return (os.getenv("TENANT_HEADER") or DEFAULT_TENANT_HEADER).strip()
 
 
-def host_check_enabled() -> bool:
-    return (os.getenv("TENANT_HOST_CHECK_ENABLED") or "").strip().lower() in ("1", "true", "yes", "on")
-
-
 def is_exempt_path(path: str) -> bool:
     return path in EXEMPT_PATHS or path.startswith(EXEMPT_PREFIXES)
+
+
+def is_callback_path(path: str) -> bool:
+    return path in CALLBACK_PATHS or path.startswith(CALLBACK_PREFIXES)
+
+
+def split_tenant_path(path: str) -> tuple[Optional[str], str]:
+    """'/t/<guid>/api/v1/x' -> ('<guid>', '/api/v1/x'); a path without the prefix -> (None, path)."""
+    if not path.startswith(TENANT_PATH_PREFIX):
+        return None, path
+    guid, _, rest = path[len(TENANT_PATH_PREFIX):].partition("/")
+    return (guid.strip() or None), "/" + rest
 
 
 def _header(scope: Scope, name: str) -> Optional[str]:
@@ -80,13 +99,6 @@ def _error(status_code: int, code: str, title: str, developer_message: str) -> J
     body = ResponseHelper.error_response(status_code=status_code, error=code, title=title,
                                          developer_message=developer_message)
     return JSONResponse(status_code=status_code, content=jsonable_encoder(body))
-
-
-def _host_matches(tenant: TenantConfig, request_host: Optional[str]) -> bool:
-    host = normalize_host(request_host)
-    if not host:
-        return False
-    return host in tenant.hosts or strip_port(host) in tenant.hosts
 
 
 async def _find_tenant(guid: str) -> Optional[TenantConfig]:
@@ -109,33 +121,40 @@ class TenantMiddleware:
         if scope["type"] != "http" or is_env_mode():
             await self.app(scope, receive, send)
             return
-        if scope.get("method") == "OPTIONS" or is_exempt_path(scope.get("path") or ""):
+
+        path = scope.get("path") or ""
+        path_guid, route_path = split_tenant_path(path)
+        if path_guid is not None:
+            # Route the request as if the prefix were not there (raw_path too: some code reads it).
+            scope = dict(scope, path=route_path, raw_path=route_path.encode("utf-8"))
+
+        if scope.get("method") == "OPTIONS" or (path_guid is None and is_exempt_path(route_path)):
             await self.app(scope, receive, send)
             return
 
-        response, tenant = await self._resolve(scope)
+        response, tenant = await self._resolve(scope, path_guid, route_path)
         if response is not None:
             await response(scope, receive, send)
             return
         with tenant_scope(tenant):
             await self.app(scope, receive, send)
 
-    async def _resolve(self, scope: Scope) -> tuple[Optional[JSONResponse], Optional[TenantConfig]]:
+    async def _resolve(self, scope: Scope, path_guid: Optional[str],
+                       route_path: str) -> tuple[Optional[JSONResponse], Optional[TenantConfig]]:
         header = tenant_header_name()
-        guid = (_header(scope, header) or "").strip()
+        header_guid = (_header(scope, header) or "").strip() or None
+        if path_guid and header_guid and path_guid != header_guid:
+            return _error(400, TENANT_MISMATCH, "Tenant mismatch",
+                          f"The URL and the {header} header name different tenants"), None
+        guid = path_guid or header_guid
         if not guid:
             return _error(400, TENANT_REQUIRED, "Tenant required",
                           f"The {header} header is required"), None
         tenant = await _find_tenant(guid)
         if tenant is None or tenant.status in (TenantStatus.DRAFT, TenantStatus.ARCHIVED):
-            return _error(404, TENANT_NOT_FOUND, "Tenant not found",
-                          f"No active tenant matches the {header} header"), None
-        if tenant.status == TenantStatus.SUSPENDED:
+            return _error(404, TENANT_NOT_FOUND, "Tenant not found", "No active tenant matches the request"), None
+        if tenant.status == TenantStatus.SUSPENDED and not is_callback_path(route_path):
             return _error(403, TENANT_SUSPENDED, "Tenant suspended", "This tenant is suspended"), None
-        if not tenant.is_live:
-            return _error(404, TENANT_NOT_FOUND, "Tenant not found",
-                          f"No active tenant matches the {header} header"), None
-        if host_check_enabled() and tenant.hosts and not _host_matches(tenant, _header(scope, "host")):
-            return _error(403, TENANT_HOST_MISMATCH, "Tenant host mismatch",
-                          "The request address does not belong to this tenant"), None
+        if tenant.status not in (TenantStatus.LIVE, TenantStatus.SUSPENDED):
+            return _error(404, TENANT_NOT_FOUND, "Tenant not found", "No active tenant matches the request"), None
         return None, tenant

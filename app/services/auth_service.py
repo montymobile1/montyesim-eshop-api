@@ -15,7 +15,7 @@ from app.config.config import authenticate, supabase_client, dcb_service_instanc
     is_user_banned
 from app.config.constants import ErrorMessages, OtpChannelEnum
 from app.config.db import ConfigKeysEnum
-from app.config.helper import _env_mode, get_config, get_secret, MissingSecretError
+from app.config.helper import _env_mode, get_config, get_secret, MissingSecretError, get_env_or_tenant_setting
 from app.config.utils import truncate_two_decimals_decimal
 from app.exceptions import CustomException, BadRequestException
 from app.models.user import UserModel, UsersCopyModel
@@ -125,7 +125,7 @@ class AuthService:
             user_wallet_request_dto = UserWalletRequestDto(
                 user_id=user_id,
                 amount=0.0,
-                currency=os.getenv("SYSTEM_CURRENCY", "USD")
+                currency=get_env_or_tenant_setting("SYSTEM_CURRENCY", "USD")
             )
             wallet = await self.__user_wallet_service.create_wallet(user_wallet_request_dto)
             if wallet:
@@ -297,7 +297,7 @@ class AuthService:
                                  "should_notify": False,
                                  "login_type": "email",
                                  "language": language,
-                                 "currency": os.getenv("DEFAULT_CURRENCY", "USD"),
+                                 "currency": get_env_or_tenant_setting("DEFAULT_CURRENCY", "USD"),
                              })
                 return ResponseHelper.success_response()
         except Exception as e:
@@ -366,7 +366,7 @@ class AuthService:
                         "should_notify": False,
                         "display_email": user_email,
                         "language": language,
-                        "currency": os.getenv("DEFAULT_CURRENCY", "USD"),
+                        "currency": get_env_or_tenant_setting("DEFAULT_CURRENCY", "USD"),
                     }
                 }
             })
@@ -408,7 +408,7 @@ class AuthService:
             )
             self.__upsert_device(user_id=response.user.id, device_id=device_id, is_logged_in=True)
             user_wallet = await self.create_wallet_if_not_exists(user_id=response.user.id,
-                                                                 currency_code=os.getenv("DEFAULT_CURRENCY"))
+                                                                 currency_code=get_env_or_tenant_setting("DEFAULT_CURRENCY"))
             return ResponseHelper.success_data_response(
                 DtoMapper.to_auth_response(supabase_response=response, user_wallet=user_wallet), 0)
         except Exception as e:
@@ -428,7 +428,7 @@ class AuthService:
                 "password": review[2]
             })
             return ResponseHelper.success_data_response(DtoMapper.to_auth_response(response), 0)
-        if not re.match(os.getenv("PHONE_REGEX", DEFAULT_PHONE_REGEX), verify_otp_request.phone):
+        if not re.match(get_env_or_tenant_setting("PHONE_REGEX", DEFAULT_PHONE_REGEX), verify_otp_request.phone):
             raise CustomException(code=400, name=ErrorMessages.INVALID_PHONE_NUMBER,
                                   details="Invalid phone number")
         user = self.__user_repo.get_first_by(filters={"metadata ->> msisdn ": verify_otp_request.phone}, where={})
@@ -442,7 +442,7 @@ class AuthService:
         response = self.__create_phone_user_session(user_id=user.id, email=user_email)
         self.__upsert_device(user_id=response.user.id, device_id=device_id, is_logged_in=True)
         user_wallet = await self.create_wallet_if_not_exists(user_id=response.user.id,
-                                                             currency_code=os.getenv("DEFAULT_CURRENCY"))
+                                                             currency_code=get_env_or_tenant_setting("DEFAULT_CURRENCY"))
         return ResponseHelper.success_data_response(
             DtoMapper.to_auth_response(supabase_response=response, user_wallet=user_wallet), 0)
 

@@ -1,17 +1,17 @@
-"""SaaS: the tenant middleware. Env mode (default): nothing changes. Multi-tenant mode: header -> tenant."""
+"""SaaS: the tenant middleware. Env mode (default): nothing changes. Multi-tenant mode: /t/{guid}/ prefix or header."""
 
 import threading
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from app.tenancy import (EnvTenantProvider, TenantConfig, TenantStatus, current_tenant, get_tenant_provider,
                          set_tenant_provider)
-from app.tenancy.middleware import TenantMiddleware, is_exempt_path
+from app.tenancy.middleware import TenantMiddleware, is_exempt_path, split_tenant_path
 from app.tenancy.registry import TenantRegistry
 
-LIVE = TenantConfig(guid="g-live", hosts=("api.live.example",))
+LIVE = TenantConfig(guid="g-live")
 NO_HOSTS = TenantConfig(guid="g-nohosts")
 SUSPENDED = TenantConfig(guid="g-susp", status=TenantStatus.SUSPENDED)
 DRAFT = TenantConfig(guid="g-draft", status=TenantStatus.DRAFT)
@@ -25,9 +25,6 @@ class Source:
     def get(self, guid):
         return self.tenants.get(guid)
 
-    def get_by_host(self, host):
-        return None
-
     def get_by_reseller_id(self, reseller_id):
         return None
 
@@ -40,7 +37,7 @@ class Source:
 
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
-    for name in ("TENANT_PROVIDER", "TENANT_GUID", "TENANT_HEADER", "TENANT_HOST_CHECK_ENABLED"):
+    for name in ("TENANT_PROVIDER", "TENANT_GUID", "TENANT_HEADER"):
         monkeypatch.delenv(name, raising=False)
     set_tenant_provider(None)
     yield
@@ -63,6 +60,11 @@ def small_app():
     @app.get("/api/v1/sync")
     def sync_route():
         return {"guid": current_tenant().guid, "thread": threading.current_thread().name}
+
+    @app.post("/bi/applink/v1.0/debit/notify")
+    async def notify(request: Request):
+        return {"guid": current_tenant().guid, "path": request.url.path,
+                "raw_path": request.scope["raw_path"].decode()}
 
     @app.post("/api/v1/callback/payment-webhook")
     async def callback():
@@ -178,16 +180,53 @@ def test_exempt_paths(path, exempt):
     assert is_exempt_path(path) is exempt
 
 
-def test_host_check(multi, client, monkeypatch):
-    headers = {"X-Tenant-Id": "g-live", "Host": "evil.example"}
-    assert client.get("/api/v1/async", headers=headers).status_code == 200  # flag off by default
-    monkeypatch.setenv("TENANT_HOST_CHECK_ENABLED", "true")
-    response = client.get("/api/v1/async", headers=headers)
-    assert response.status_code == 403 and response.json()["message"] == "tenant_host_mismatch"
-    for host in ("api.live.example", "API.LIVE.EXAMPLE:8443"):
-        assert client.get("/api/v1/async", headers={"X-Tenant-Id": "g-live", "Host": host}).status_code == 200
-    # a tenant without hosts is not checked
-    assert client.get("/api/v1/async", headers={"X-Tenant-Id": "g-nohosts", "Host": "x"}).status_code == 200
+def test_env_mode_ignores_the_path_prefix(client):
+    # single-tenant mode: /t/... is not special, the route does not exist (as before: 404)
+    assert client.post("/t/g-live/api/v1/callback/payment-webhook").status_code == 404
+
+
+@pytest.mark.parametrize("path, expected", [
+    ("/t/abc/api/v1/callback/payment-webhook", ("abc", "/api/v1/callback/payment-webhook")),
+    ("/t/abc/bi/applink/v1.0/debit/notify", ("abc", "/bi/applink/v1.0/debit/notify")),
+    ("/t/abc", ("abc", "/")),
+    ("/t//api/v1/x", (None, "/api/v1/x")),
+    ("/api/v1/t/abc", (None, "/api/v1/t/abc")),
+    ("/tx/abc/api", (None, "/tx/abc/api")),
+])
+def test_split_tenant_path(path, expected):
+    assert split_tenant_path(path) == expected
+
+
+def test_path_prefix_names_the_tenant_of_a_callback(multi, client):
+    body = client.post("/t/g-live/api/v1/callback/payment-webhook").json()
+    assert body == {"guid": "g-live"}
+    body = client.post("/t/g-live/bi/applink/v1.0/debit/notify?order_id=7").json()
+    assert body == {"guid": "g-live", "path": "/bi/applink/v1.0/debit/notify",
+                    "raw_path": "/bi/applink/v1.0/debit/notify"}
+
+
+def test_path_prefix_on_a_normal_route(multi, client):
+    assert client.get("/t/g-live/api/v1/sync").json()["guid"] == "g-live"
+
+
+def test_suspended_tenant_callbacks_still_served(multi, client):
+    # a payment already taken must be completed for a suspended client
+    assert client.post("/t/g-susp/api/v1/callback/payment-webhook").json() == {"guid": "g-susp"}
+    assert client.post("/t/g-susp/bi/applink/v1.0/debit/notify").json()["guid"] == "g-susp"
+    response = client.get("/t/g-susp/api/v1/async")
+    assert response.status_code == 403 and response.json()["message"] == "tenant_suspended"
+
+
+@pytest.mark.parametrize("guid", ["g-unknown", "g-draft", "g-arch"])
+def test_path_prefix_unknown_draft_archived(multi, client, guid):
+    response = client.post(f"/t/{guid}/api/v1/callback/payment-webhook")
+    assert response.status_code == 404 and response.json()["message"] == "tenant_not_found"
+
+
+def test_path_and_header_must_agree(multi, client):
+    response = client.get("/t/g-live/api/v1/async", headers={"X-Tenant-Id": "g-nohosts"})
+    assert response.status_code == 400 and response.json()["message"] == "tenant_mismatch"
+    assert client.get("/t/g-live/api/v1/async", headers={"X-Tenant-Id": "g-live"}).json() == {"guid": "g-live"}
 
 
 # --- the real app: order of middlewares --------------------------------------------------------------------

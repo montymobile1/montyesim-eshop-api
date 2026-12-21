@@ -9,8 +9,9 @@ from starlette.responses import JSONResponse, RedirectResponse
 
 from app.schemas.response import ResponseHelper
 from app.services.callback_service import CallbackService
-from app.services.integration.link_aja import (LinkAjaConfig, frontend_return_url, frontend_top_up_return_url,
-                                               is_link_aja_enabled, valid_order_id)
+from app.services.integration.link_aja import (TENANT_GUID_PARAM, LinkAjaConfig, frontend_return_url,
+                                               frontend_top_up_return_url, is_link_aja_enabled,
+                                               tenant_guid_from_query, valid_order_id)
 from app.services.link_aja_callback_service import LinkAjaCallbackService
 from app.tenancy import TenantConfig, TenantNotFoundError, TenantStatus, is_env_mode, resolve_tenant_for_callback
 from app.tenancy.context import tenant_scope
@@ -51,7 +52,7 @@ async def link_aja_callback(request: Request):
 
 
 @router.get("/linkaja", include_in_schema=False)
-async def link_aja_return(order_id: Optional[str] = Query(default=None)):
+async def link_aja_return(request: Request, order_id: Optional[str] = Query(default=None)):
     """LinkAja sends the customer back to the urlParams URL (the same URL as
     the notify, opened as a GET), then this redirects to
     LINKAJA_FRONTEND_RETURN_URL, or for a LinkAja top-up to
@@ -62,7 +63,39 @@ async def link_aja_return(order_id: Optional[str] = Query(default=None)):
     timeout). The query string is not trusted for state: only LinkAja's own
     00 answer, via the same atomic claim as the job, marks the order paid.
     Whatever happens, the customer is redirected.
+
+    Single-tenant mode: exactly as before. Multi-tenant mode: the whole return runs inside the tenant already
+    set for this request (/t/{tenant_guid}/ path prefix) or else the one named by the tenant_guid query
+    parameter (put on the URL when the payment was created); none, unknown, draft or archived -> 404.
     """
+    if is_env_mode():
+        return await _link_aja_return(order_id)
+    tenant = await _link_aja_return_tenant(request)
+    if tenant is None:
+        logger.warning(f"[LinkAja] return without a known tenant ({TENANT_GUID_PARAM} missing or unknown)")
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    with tenant_scope(tenant):
+        return await _link_aja_return(order_id)
+
+
+async def _link_aja_return_tenant(request: Request) -> Optional[TenantConfig]:
+    """Multi-tenant mode: the tenant of a LinkAja browser return, or None."""
+    from app.tenancy import current_tenant_or_none
+    tenant = current_tenant_or_none()
+    if tenant is None:
+        guid = tenant_guid_from_query(request.url.query)
+        if not guid:
+            return None
+        try:
+            tenant = await run_in_threadpool(lambda: resolve_tenant_for_callback(tenant_guid=guid))
+        except TenantNotFoundError:
+            return None
+    if tenant.status in (TenantStatus.DRAFT, TenantStatus.ARCHIVED):
+        return None
+    return tenant
+
+
+async def _link_aja_return(order_id: Optional[str]):
     order_id = valid_order_id(order_id)
     if order_id and is_link_aja_enabled():
         try:

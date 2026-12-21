@@ -43,6 +43,7 @@ from app.services.admin.auth_service import (AUTH_SERVICE_UNAVAILABLE, AUTH_USER
                                              _default_audit, _is_upstream_failure)
 from app.services.admin import admin_mailer
 from app.services.admin.password_reset_tokens import MAX_LINKS_PER_HOUR, PasswordResetTokens
+from app.config.helper import get_env_or_tenant_setting
 
 #: GoTrue admin list page size, and a safety cap on pages read per request (100k accounts)
 LIST_PAGE_SIZE = 1000
@@ -69,7 +70,7 @@ def _role_of(user: Any) -> Optional[str]:
 
 
 def _reset_url() -> Optional[str]:
-    return (os.getenv("ADMIN_PASSWORD_RESET_URL") or "").strip() or None
+    return (get_env_or_tenant_setting("ADMIN_PASSWORD_RESET_URL") or "").strip() or None
 
 
 def _default_device_revoker(user_id: str, ctx: AuditContext) -> int:

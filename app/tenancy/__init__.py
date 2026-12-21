@@ -13,7 +13,7 @@ here returns what the code read before: the current flow does not change.
 
 from typing import Mapping, Optional
 
-from app.tenancy.context import bind_current_tenant, current_tenant, tenant_scope
+from app.tenancy.context import bind_current_tenant, current_tenant, current_tenant_or_none, tenant_scope
 from app.tenancy.models import (EnvTenantConfig, NoTenantError, TenantConfig, TenantNotFoundError,
                                 TenantStatus)
 from app.tenancy.resources import reset_tenant_resources, tenant_resource
@@ -95,6 +95,7 @@ __all__ = [
     "TenantStatus",
     "bind_current_tenant",
     "current_tenant",
+    "current_tenant_or_none",
     "get_optional_tenant_secret",
     "get_tenant_provider",
     "get_tenant_secret",

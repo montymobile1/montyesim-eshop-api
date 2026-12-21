@@ -31,8 +31,6 @@ class TenantConfigProvider(Protocol):
 
     def get(self, guid: str) -> Optional[TenantConfig]: ...
 
-    def get_by_host(self, host: str) -> Optional[TenantConfig]: ...
-
     def get_by_reseller_id(self, reseller_id: str) -> Optional[TenantConfig]: ...
 
     def list_live(self) -> list[TenantConfig]: ...
@@ -54,10 +52,6 @@ class EnvTenantProvider:
     def get(self, guid: str) -> Optional[TenantConfig]:
         return self._tenant if guid and guid == self._tenant.guid else None
 
-    def get_by_host(self, host: str) -> Optional[TenantConfig]:
-        # The environment tenant owns no API address; callers fall back to default_tenant().
-        return None
-
     def get_by_reseller_id(self, reseller_id: str) -> Optional[TenantConfig]:
         own = self._tenant.reseller_id
         return self._tenant if reseller_id and own and reseller_id == own else None
@@ -73,21 +67,6 @@ class EnvTenantProvider:
 
 class TenantConfigFileError(ValueError):
     """The tenants file is missing or invalid. The message names the file and the place, never a value."""
-
-
-def normalize_host(host: Optional[str]) -> str:
-    """Lower case, no surrounding spaces, no trailing dot."""
-    return (host or "").strip().lower().rstrip(".")
-
-
-def strip_port(host: str) -> str:
-    """'api.a.com:8000' -> 'api.a.com', '[::1]:8000' -> '[::1]'; a host without a port is returned as is."""
-    if host.startswith("["):
-        end = host.find("]")
-        return host[:end + 1] if end != -1 else host
-    if host.count(":") == 1:
-        return host.split(":", 1)[0]
-    return host
 
 
 def _string_map(value: Any, where: str) -> dict[str, str]:
@@ -123,15 +102,11 @@ def _parse_tenant(raw: Any, index: int, path: Path) -> TenantConfig:
         db_version = int(db_version) if db_version is not None else None
     except (TypeError, ValueError):
         raise TenantConfigFileError(f"{where}: settings_version and db_version must be integers") from None
-    hosts = raw.get("hosts") or []
-    if not isinstance(hosts, list) or not all(isinstance(h, str) for h in hosts):
-        raise TenantConfigFileError(f"{where}.hosts must be a list of strings")
     return TenantConfig(
         guid=guid.strip(),
         status=status,
         settings_version=settings_version,
         db_version=db_version,
-        hosts=tuple(normalize_host(h) for h in hosts if normalize_host(h)),
         settings=_string_map(raw.get("settings"), f"{where}.settings"),
         secrets=_string_map(raw.get("secrets"), f"{where}.secrets"),
     )
@@ -176,7 +151,6 @@ class FileTenantProvider:
         self._lock = threading.Lock()
         self._mtime: Optional[int] = None
         self._by_guid: dict[str, TenantConfig] = {}
-        self._by_host: dict[str, TenantConfig] = {}
         self._by_reseller: dict[str, TenantConfig] = {}
         self._load(initial=True)
 
@@ -202,15 +176,11 @@ class FileTenantProvider:
             logger.error(f"{exc}; keeping the last loaded tenants")
             self._mtime = mtime
             return
-        by_host: dict[str, TenantConfig] = {}
         by_reseller: dict[str, TenantConfig] = {}
         for tenant in tenants:
-            for host in tenant.hosts:
-                by_host.setdefault(host, tenant)
             if tenant.reseller_id:
                 by_reseller.setdefault(tenant.reseller_id, tenant)
         self._by_guid = {t.guid: t for t in tenants}
-        self._by_host = by_host
         self._by_reseller = by_reseller
         self._mtime = mtime
 
@@ -223,13 +193,6 @@ class FileTenantProvider:
             return None
         self._refresh()
         return self._by_guid.get(guid.strip())
-
-    def get_by_host(self, host: str) -> Optional[TenantConfig]:
-        wanted = normalize_host(host)
-        if not wanted:
-            return None
-        self._refresh()
-        return self._by_host.get(wanted) or self._by_host.get(strip_port(wanted))
 
     def get_by_reseller_id(self, reseller_id: str) -> Optional[TenantConfig]:
         if not reseller_id:

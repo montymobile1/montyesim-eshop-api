@@ -7,7 +7,7 @@ from typing import List
 from gotrue import AuthResponse
 from loguru import logger
 
-from app.config.context import currency_context
+from app.config.context import context_currency
 from app.models.app import CurrencyModel
 from app.models.notification import NotificationModel
 from app.models.promotion import PromotionUsageModel
@@ -22,6 +22,10 @@ from app.schemas.home import BundleDTO, BundleCategoryDTO, CountryDTO, RegionDTO
 from app.schemas.promotion import PromotionHistoryDto
 from app.schemas.user_wallet import UserWalletResponse
 from app.tenancy import get_tenant_setting, is_env_mode
+from app.config.helper import EnvDefault, get_env_or_tenant_setting
+
+# Defaults that used to be os.getenv(...) in the signatures below (read at import): see EnvDefault.
+_DEFAULT_CURRENCY_ARG = EnvDefault("DEFAULT_CURRENCY")
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 
@@ -52,12 +56,12 @@ class DtoMapper:
         except Exception as e:
             logger.debug(f"error while mapping countries for bundle {bundle.get('recordGuid', 'unknown')}: {e}")
             countries = []
-        currency_code = currency_context.get() if currency is None else currency
+        currency_code = context_currency() if currency is None else currency
         original_price = bundle["price"]
         price = bundle["exchangedPrice"] if bundle["exchangedPrice"] is not None else original_price
         gprs_limit = bundle_info.get("gprsLimit", 0)
         gprs_limit_display = f'{gprs_limit} {bundle_info.get("dataUnit")}' if gprs_limit >= 0 else "∞ Unlimited"
-        if os.getenv("DISPLAY_PRICE", "normal") == "rounded":
+        if get_env_or_tenant_setting("DISPLAY_PRICE", "normal") == "rounded":
             price_display = f'{int(ceil(round(price, 2)))} {currency_code}'
         else:
             price_display = f'{round(price, 2):.2f} {currency_code}'
@@ -435,11 +439,11 @@ class DtoMapper:
             "order_date": user_order.created_at,
             "order_type": user_order.order_type,
             "bundle_details": BundleDTO.model_validate_json(user_order.bundle_data),
-            "company_name": os.getenv("MERCHANT_DISPLAY_NAME", "Company Name"),
-            "company_address": os.getenv("MERCHANT_ADDRESS", "Company Address"),
-            "company_phone": os.getenv("MERCHANT_PHONE", "Company Phone"),
-            "company_email": os.getenv("MERCHANT_EMAIL", "Company Email"),
-            "company_website": os.getenv("MERCHANT_WEBSITE", "https://example.com"),
+            "company_name": get_env_or_tenant_setting("MERCHANT_DISPLAY_NAME", "Company Name"),
+            "company_address": get_env_or_tenant_setting("MERCHANT_ADDRESS", "Company Address"),
+            "company_phone": get_env_or_tenant_setting("MERCHANT_PHONE", "Company Phone"),
+            "company_email": get_env_or_tenant_setting("MERCHANT_EMAIL", "Company Email"),
+            "company_website": get_env_or_tenant_setting("MERCHANT_WEBSITE", "https://example.com"),
             "payment_type": user_order.payment_type
         }
         return UserOrderHistoryResponse.model_validate(data)
@@ -455,7 +459,8 @@ class DtoMapper:
 
     @staticmethod
     def to_auth_response(supabase_response: AuthResponse, user_wallet: UserWalletResponse = None,
-                         currency: str = os.getenv("DEFAULT_CURRENCY")) -> AuthResponseDTO:
+                         currency: str = _DEFAULT_CURRENCY_ARG) -> AuthResponseDTO:
+        currency = _DEFAULT_CURRENCY_ARG.resolve(currency)
         user_metadata = supabase_response.user.user_metadata
         fullname = user_metadata.get("full_name", "").strip()
 
@@ -486,7 +491,7 @@ class DtoMapper:
             should_notify=user_metadata.get("should_notify", False),
             referral_code=referral_code,
             balance=user_wallet.balance if user_wallet else 0,
-            currency_code=user_metadata.get("currency", os.getenv("DEFAULT_CURRENCY")),
+            currency_code=user_metadata.get("currency", get_env_or_tenant_setting("DEFAULT_CURRENCY")),
             email_editable=email_editable,
             phone_editable=phone_editable,
             language=user_metadata.get("language", "En"),
@@ -521,7 +526,7 @@ class DtoMapper:
     def bundle_currency_update(bundle: BundleDTO, currency: str = None, rate: float = 1.0) -> BundleDTO:
         price = bundle.original_price * rate
         bundle.currency_code = currency
-        if os.getenv("DISPLAY_PRICE", "normal") == "rounded":
+        if get_env_or_tenant_setting("DISPLAY_PRICE", "normal") == "rounded":
             price = int(ceil(price))
         bundle.price = price
         bundle.price_display = f'{bundle.price:.2f} {currency}'

@@ -9,7 +9,7 @@ from app.tenancy import TenantConfig, set_tenant_provider, tenant_resource, tena
 from app.tenancy import resources
 from app.tenancy.registry import MISSING, TenantRegistry
 
-A = TenantConfig(guid="g-a", hosts=("api.a.example",), secrets={"RESELLER_ID": "res-a"})
+A = TenantConfig(guid="g-a", secrets={"RESELLER_ID": "res-a"})
 B = TenantConfig(guid="g-b", secrets={"RESELLER_ID": "res-b"})
 
 
@@ -29,10 +29,6 @@ class CountingSource:
     def get(self, guid):
         self._count("get")
         return self.tenants.get(guid)
-
-    def get_by_host(self, host):
-        self._count("host")
-        return next((t for t in self.tenants.values() if host in t.hosts), None)
 
     def get_by_reseller_id(self, reseller_id):
         self._count("reseller")
@@ -123,18 +119,13 @@ def test_concurrent_first_loads_reach_the_source_once(clock):
     assert source.calls["get"] == 1
 
 
-def test_host_and_reseller_lookups_are_cached(clock):
+def test_reseller_lookups_are_cached(clock):
     source, registry = make(clock, A, B)
-    assert registry.get_by_host("API.A.example") is A
-    assert registry.get_by_host("api.a.example") is A
-    assert registry.get_by_host("unknown.example") is None
-    assert registry.get_by_host("unknown.example") is None
-    assert source.calls["host"] == 2
     assert registry.get_by_reseller_id("res-b") is B
     assert registry.get_by_reseller_id("res-b") is B
     assert source.calls["reseller"] == 1
     # the tenant itself came from the lookup, so a GUID read needs no source call
-    assert registry.get("g-a") is A and source.calls["get"] == 0
+    assert registry.get("g-b") is B and source.calls["get"] == 0
 
 
 def test_list_live_is_cached(clock):
@@ -152,9 +143,8 @@ def test_invalidate_drops_the_tenant_its_lookups_and_its_objects(clock):
     set_tenant_provider(registry)
     registry.get("g-a")
     registry.get("g-b")
-    registry.get_by_host("api.a.example")
     registry.get_by_reseller_id("res-a")
-    registry.get_by_host("new.example")  # not found, cached
+    registry.get_by_reseller_id("res-new")  # not found, cached
     built = []
     with tenant_scope(A):
         tenant_resource("client", lambda t: built.append(t.guid) or object())
@@ -166,10 +156,9 @@ def test_invalidate_drops_the_tenant_its_lookups_and_its_objects(clock):
     registry.get("g-a")
     registry.get("g-b")
     assert source.calls["get"] == 3  # g-a, g-b initially, g-a again
-    registry.get_by_host("api.a.example")
     registry.get_by_reseller_id("res-a")
-    registry.get_by_host("new.example")  # not-found lookups are dropped too (a new host may now exist)
-    assert source.calls["host"] == 4 and source.calls["reseller"] == 2
+    registry.get_by_reseller_id("res-new")  # not-found lookups are dropped too (a new tenant may now exist)
+    assert source.calls["reseller"] == 4
 
 
 def test_invalidate_all(clock):

@@ -13,6 +13,7 @@ from app.schemas.dto_mapper import DtoMapper
 from app.schemas.home import CountryDTO, RegionDTO, BundleDTO
 from app.schemas.response import ResponseHelper
 from app.services.task_executor import TaskExecutor
+from app.config.helper import get_env_or_tenant_setting
 
 
 class GroupingService:
@@ -36,7 +37,7 @@ class GroupingService:
         return tags
 
     async def get_all_countries(self, locale: str) -> List[CountryDTO]:
-        if locale == os.getenv("DEFAULT_LOCALE", "en"):
+        if locale == get_env_or_tenant_setting("DEFAULT_LOCALE", "en"):
             tags = await self.__get_all_tags_by_group_id(group_id=1)
         else:
             tags = await self.__get_all_tags_by_group_id_with_language(group_id=1, locale=locale)
@@ -45,7 +46,7 @@ class GroupingService:
         return [CountryDTO.model_validate(tag.data) for tag in tags]
 
     async def get_all_regions(self, locale: str) -> List[RegionDTO]:
-        if locale == os.getenv("DEFAULT_LOCALE", "en"):
+        if locale == get_env_or_tenant_setting("DEFAULT_LOCALE", "en"):
             tags = await self.__get_all_tags_by_group_id(group_id=2)
         else:
             tags = await self.__get_all_tags_by_group_id_with_language(group_id=2, locale=locale)
@@ -84,7 +85,7 @@ class GroupingService:
                             supported_ships]
                     except Exception as e:
                         logger.error(f"Failed to support chips: {e}")
-                    if locale != os.getenv("DEFAULT_LOCALE", "en"):
+                    if locale != get_env_or_tenant_setting("DEFAULT_LOCALE", "en"):
                         tags_id = [bundle_country.id for bundle_country in bundle_dto.countries]
                         country_tags = self.__tag_repo.select_procedure(
                             function_name="get_translated_tag_by_tag_id_list",
@@ -119,7 +120,7 @@ class GroupingService:
                 bundle = bundles_list[0]
                 if bundle and bundle.data:
                     bundle_dto = BundleDTO(**bundle.data)
-                    if locale != os.getenv("DEFAULT_LOCALE", "en"):
+                    if locale != get_env_or_tenant_setting("DEFAULT_LOCALE", "en"):
                         tags_id = [bundle_country.id for bundle_country in bundle_dto.countries]
                         country_tags = self.__tag_repo.select_procedure(
                             function_name="get_translated_tag_by_tag_id_list",

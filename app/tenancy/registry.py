@@ -3,8 +3,8 @@
   * a tenant found by GUID is kept TENANT_CACHE_TTL_SECONDS (default 300);
   * an unknown GUID is remembered as "not found" for TENANT_NOT_FOUND_TTL_SECONDS (default 30), so random
     GUIDs in a header do not hammer the source;
-  * concurrent first loads of the same GUID (host, reseller ID) reach the source once (striped locks);
-  * host and reseller-ID lookups are cached too (they store the GUID, the tenant itself sits in the GUID cache);
+  * concurrent first loads of the same GUID (or reseller ID) reach the source once (striped locks);
+  * reseller-ID lookups are cached too (they store the GUID, the tenant itself sits in the GUID cache);
   * invalidate(guid) / invalidate_all() drop cached entries and the tenant's built objects
     (reset_tenant_resources). An EM invalidation webhook calls invalidate(guid) when a client changes.
 
@@ -63,7 +63,6 @@ class TenantRegistry:
         self._mutex = threading.Lock()  # guards the dicts below (held briefly, never during a source call)
         self._stripes = [threading.Lock() for _ in range(_LOCK_STRIPES)]
         self._by_guid: dict[str, _Entry] = {}       # guid -> TenantConfig | None
-        self._by_host: dict[str, _Entry] = {}       # host -> guid | None
         self._by_reseller: dict[str, _Entry] = {}   # reseller id -> guid | None
         self._live: Optional[_Entry] = None         # list[TenantConfig]
 
@@ -144,12 +143,6 @@ class TenantRegistry:
             self._store(self._by_guid, guid, tenant)
             return tenant
 
-    def get_by_host(self, host: str) -> Optional[TenantConfig]:
-        key = (host or "").strip().lower()
-        if not key:
-            return None
-        return self._lookup(self._by_host, "host", key, self._source.get_by_host)
-
     def get_by_reseller_id(self, reseller_id: str) -> Optional[TenantConfig]:
         if not reseller_id:
             return None
@@ -182,7 +175,7 @@ class TenantRegistry:
         """Forget one tenant (EM says its settings changed): cached config, lookups pointing to it, built objects."""
         with self._mutex:
             self._by_guid.pop(guid, None)
-            for table in (self._by_host, self._by_reseller):
+            for table in (self._by_reseller,):
                 for key in [k for k, e in table.items() if e.value == guid or e.value is None]:
                     del table[key]
             self._live = None
@@ -192,7 +185,6 @@ class TenantRegistry:
         """Forget every tenant and every built object."""
         with self._mutex:
             self._by_guid.clear()
-            self._by_host.clear()
             self._by_reseller.clear()
             self._live = None
         reset_tenant_resources(None)
