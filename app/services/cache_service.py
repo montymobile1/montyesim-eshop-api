@@ -4,7 +4,17 @@ from typing import TypeVar, Type, Optional, List, Union
 from loguru import logger
 from pydantic import BaseModel, TypeAdapter
 
+from app.tenancy import current_tenant, is_env_mode
+
 T = TypeVar('T', bound=BaseModel)
+
+
+def _tenant_key(key: str) -> str:
+    """The cache key as given in single-tenant mode (as before); "<tenant guid>:<key>" in multi-tenant mode, so
+    one tenant never reads or clears another tenant's entries (NoTenantError when no tenant is set)."""
+    if is_env_mode():
+        return key
+    return f"{current_tenant().guid}:{key}"
 
 
 class CacheService:
@@ -26,6 +36,7 @@ class CacheService:
             # List of models
             await CacheService.add_to_cache("bundles:all:en", bundle_list, ttl=3600)
         """
+        cache_key = _tenant_key(cache_key)  # outside try: a missing tenant must fail, not look like a miss
         try:
             cache = aiocache.caches.get("default")
 
@@ -57,6 +68,7 @@ class CacheService:
         Example:
             bundle = await CacheService.read_from_cache("bundle_123", BundleDTO)
         """
+        cache_key = _tenant_key(cache_key)  # outside try: a missing tenant must fail, not look like a miss
         try:
             cached_data = await aiocache.caches.get("default").get(cache_key)
             if cached_data:
@@ -84,6 +96,7 @@ class CacheService:
         Example:
             bundles = await CacheService.read_list_from_cache("bundles:all:en", BundleDTO)
         """
+        cache_key = _tenant_key(cache_key)  # outside try: a missing tenant must fail, not look like a miss
         try:
             cached_data = await aiocache.caches.get("default").get(cache_key)
             if cached_data:
@@ -109,9 +122,15 @@ class CacheService:
         Args:
             prefix: Prefix of keys to delete. May include or omit a trailing ':' (both work).
         """
+        # Multi-tenant: only this tenant's keys. Read outside try: a missing tenant must fail loudly.
+        guid = None if is_env_mode() else current_tenant().guid
         try:
             # Normalize prefix so callers can pass either "home" or "home:"
             normalized = prefix[:-1] if prefix.endswith(":") else prefix
+            if guid is not None:
+                # "<guid>:<prefix>"; an empty prefix clears this tenant's keys only, never the whole cache.
+                # Memory backend matches key.startswith(namespace); Redis matches "<namespace>:*".
+                normalized = f"{guid}:{normalized}" if normalized else guid
             cache = aiocache.caches.get("default")
             # The `clear(namespace)` call will use the backend implementation to
             # remove keys in that namespace (Redis uses namespace:* pattern).

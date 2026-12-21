@@ -18,6 +18,7 @@ from app.schemas.response import ResponseHelper
 from app.i18n import translate, get_locale, set_locale
 from app.services.integration.link_aja import is_link_aja_enabled
 from app.services.scheduler_service import SchedulerService
+from app.tenancy.middleware import TenantMiddleware
 
 
 @asynccontextmanager
@@ -131,6 +132,11 @@ def handle_validations(request: Request, exc):
         status_code=400,
         content=jsonable_encoder(response_data),
     )
+
+
+# SaaS: finds the tenant of each request (does nothing with TENANT_PROVIDER=env, the default). Registered
+# before add_cors_headers / CORSMiddleware so it runs inside them: its error responses get the CORS headers.
+esim_app.add_middleware(TenantMiddleware)
 
 
 @esim_app.middleware("http")

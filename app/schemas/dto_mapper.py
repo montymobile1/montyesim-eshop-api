@@ -21,8 +21,17 @@ from app.schemas.esim_hub import ContentResponse
 from app.schemas.home import BundleDTO, BundleCategoryDTO, CountryDTO, RegionDTO, CurrencyDto
 from app.schemas.promotion import PromotionHistoryDto
 from app.schemas.user_wallet import UserWalletResponse
+from app.tenancy import get_tenant_setting, is_env_mode
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
+
+
+def _supabase_url() -> str:
+    """Base URL of the media images: the value read at import in single-tenant mode (as before), the current
+    tenant's SUPABASE_URL in multi-tenant mode."""
+    if is_env_mode():
+        return SUPABASE_URL
+    return get_tenant_setting("SUPABASE_URL", "")
 
 
 class DtoMapper:
@@ -77,7 +86,7 @@ class DtoMapper:
             "is_active": bundle.get("isActive", True),
         }
         bundle_data[
-            "icon"] = f'{SUPABASE_URL}/storage/v1/object/public/media/bundle_{bundle_data.get("bundle_code", "generic")}.png'
+            "icon"] = f'{_supabase_url()}/storage/v1/object/public/media/bundle_{bundle_data.get("bundle_code", "generic")}.png'
         return BundleDTO.model_validate(bundle_data)
 
     @staticmethod
@@ -89,7 +98,7 @@ class DtoMapper:
             "country_code": country.get("isoCode", "Unknown"),
             "iso3_code": country.get("isoCode3", "Unknown"),
             "zone_name": country.get("zone", "Unknown"),
-            "icon": f"{SUPABASE_URL}/storage/v1/object/public/media/country/{str(country.get('isoCode3', 'generic')).lower()}.png",
+            "icon": f"{_supabase_url()}/storage/v1/object/public/media/country/{str(country.get('isoCode3', 'generic')).lower()}.png",
         }
         return CountryDTO.model_validate(country_data)
 
@@ -99,7 +108,7 @@ class DtoMapper:
             "region_code": region.get("tag", "Unknown"),
             "region_name": region.get("name", "Unknown"),
             "zone_name": region.get("name", "Unknown"),
-            "icon": f"{SUPABASE_URL}/storage/v1/object/public/media/region/{region.get('tag', 'generic')}.png",
+            "icon": f"{_supabase_url()}/storage/v1/object/public/media/region/{region.get('tag', 'generic')}.png",
             "guid": region.get("recordGuid", "Unknown"),
         }
         return RegionDTO.model_validate(region_data)
@@ -195,7 +204,7 @@ class DtoMapper:
         bundle_category = bundle_data.bundle_category
 
         display_title = bundle_data.display_title
-        icon_url = f"{SUPABASE_URL}/storage/v1/object/public/media/region/generic.png"
+        icon_url = f"{_supabase_url()}/storage/v1/object/public/media/region/generic.png"
 
         searched_countries_array = []
         searched_region = None
@@ -209,18 +218,18 @@ class DtoMapper:
         if searched_countries_array and len(searched_countries_array) > 0:
             first_country = searched_countries_array[0]
             display_title = first_country.country_name
-            icon_url = f"{SUPABASE_URL}/storage/v1/object/public/media/country/{str(first_country.iso3_code).lower()}.png"
+            icon_url = f"{_supabase_url()}/storage/v1/object/public/media/country/{str(first_country.iso3_code).lower()}.png"
 
         elif bundle_category.type.lower() == "region" and searched_region:
             display_title = searched_region.region_name
-            icon_url = f"{SUPABASE_URL}/storage/v1/object/public/media/region/{searched_region.iso_code}.png"
+            icon_url = f"{_supabase_url()}/storage/v1/object/public/media/region/{searched_region.iso_code}.png"
         elif bundle_category.type.lower() == "global":
             display_title = bundle_category.title
-            icon_url = f"{SUPABASE_URL}/storage/v1/object/public/media/region/Global.png"
+            icon_url = f"{_supabase_url()}/storage/v1/object/public/media/region/Global.png"
         elif bundle_data.countries and len(bundle_data.countries) > 0:
             country = bundle_data.countries[0]
             display_title = country.country
-            icon_url = f"{SUPABASE_URL}/storage/v1/object/public/media/country/{str(country.iso3_code).lower()}.png"
+            icon_url = f"{_supabase_url()}/storage/v1/object/public/media/country/{str(country.iso3_code).lower()}.png"
         if bundle_data.label is not None and bundle_data.label != "":
             display_title = bundle_data.label
 

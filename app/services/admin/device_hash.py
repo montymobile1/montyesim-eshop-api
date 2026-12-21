@@ -7,13 +7,14 @@ shared by a whole office): it is stored on the row for display only.
 
 Secret: ``ADMIN_DEVICE_HASH_SECRET`` when set, else derived from the service key ``SUPABASE_KEY`` (always set),
 so no new setting is required. Changing the secret makes every browser "new" once (a code is asked).
+Multi-tenant mode: both are the current tenant's secrets (each client's hashes use its own key).
 """
 import hashlib
 import hmac
 import json
-import os
 from typing import Any, Dict
 
+from app.config.helper import get_env_or_tenant_optional_secret
 from app.schemas.admin.trusted_devices import AdminDeviceInfo
 
 #: the values that go into the hash, in this order (never reorder: every stored hash would change)
@@ -26,10 +27,10 @@ DISPLAY_FIELDS = ("browser", "browser_version", "os", "os_version", "timezone", 
 
 
 def _secret() -> bytes:
-    explicit = (os.getenv("ADMIN_DEVICE_HASH_SECRET") or "").strip()
+    explicit = (get_env_or_tenant_optional_secret("ADMIN_DEVICE_HASH_SECRET") or "").strip()
     if explicit:
         return explicit.encode("utf-8")
-    service_key = os.getenv("SUPABASE_KEY") or ""
+    service_key = get_env_or_tenant_optional_secret("SUPABASE_KEY") or ""
     return hashlib.sha256(b"admin-device-hash:" + service_key.encode("utf-8")).digest()
 
 

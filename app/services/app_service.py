@@ -9,7 +9,8 @@ from loguru import logger
 from app.config.config import esim_hub_service_instance, send_email
 from app.config.constants import ErrorMessages
 from app.config.db import ConfigKeysEnum
-from app.config.helper import get_config, is_secret_key
+from app.config.helper import (get_config, get_env_or_tenant_optional_secret, get_env_or_tenant_setting,
+                               is_secret_key)
 from app.exceptions import CustomException, DatabaseException
 from app.models.app import DeviceModel
 from app.models.user import UserModel
@@ -206,9 +207,9 @@ class AppService:
             response.append(GlobalConfiguration(key="CATALOG.BUNDLES_CACHE_VERSION", value=app_cache_key.value))
         response.append(
             GlobalConfiguration(key="whatsapp_number".upper(), value=os.getenv("WHATSAPP_NUMBER", "961123123")))
-        response.append(GlobalConfiguration(key="supabase_base_url".upper(), value=os.getenv("SUPABASE_URL")))
+        response.append(GlobalConfiguration(key="supabase_base_url".upper(), value=get_env_or_tenant_setting("SUPABASE_URL")))
         response.append(
-            GlobalConfiguration(key="supabase_base_anon_key".upper(), value=os.getenv("SUPABASE_ANON_KEY", "")))
+            GlobalConfiguration(key="supabase_base_anon_key".upper(), value=get_env_or_tenant_optional_secret("SUPABASE_ANON_KEY") or ""))
         response.append(GlobalConfiguration(key="default_currency", value=os.getenv("DEFAULT_CURRENCY", "EUR")))
         return ResponseHelper.success_data_response(response, len(response))
 

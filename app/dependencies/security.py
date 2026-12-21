@@ -1,4 +1,3 @@
-import os
 from datetime import datetime, timezone
 
 import jwt
@@ -11,6 +10,7 @@ from loguru import logger
 from app.config.config import supabase_client, is_user_banned
 from app.config.constants import ErrorMessages
 from app.config.context import auth_user_context
+from app.config.helper import get_env_or_tenant_optional_secret
 from app.exceptions import CustomException
 from app.models.user import UserModel
 
@@ -34,7 +34,9 @@ def bearer_token(credentials: HTTPAuthorizationCredentials = Security(security))
     if not credentials or not credentials.credentials:
         raise HTTPException(status_code=401, detail=ErrorMessages.BEARER_TOKEN_REQUIRED)
 
-    if os.getenv("SUPABASE_JWT_SECRET", None) is None:
+    # the environment (single-tenant, as before) or the current tenant's secret (multi-tenant); None = no local check
+    jwt_secret = get_env_or_tenant_optional_secret("SUPABASE_JWT_SECRET")
+    if jwt_secret is None:
         try:
             response: AuthResponse = supabase_client().auth.get_user(jwt=credentials.credentials)
             if response.user.is_anonymous and not response.user.email:
@@ -58,7 +60,7 @@ def bearer_token(credentials: HTTPAuthorizationCredentials = Security(security))
         auth_user_context.set(user)
         return user
     try:
-        decoded_token = jwt.decode(jwt=credentials.credentials, key=os.getenv("SUPABASE_JWT_SECRET"),
+        decoded_token = jwt.decode(jwt=credentials.credentials, key=jwt_secret,
                                    algorithms=["HS256"], audience="authenticated")
         expiry_time = datetime.fromtimestamp(decoded_token['exp'], tz=timezone.utc)
         if expiry_time < datetime.now(tz=timezone.utc):

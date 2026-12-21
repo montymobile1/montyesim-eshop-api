@@ -27,6 +27,7 @@ from loguru import logger
 from app.config.admin_permissions import permissions_for
 from app.config.config import supabase_client
 from app.config.constants import ErrorMessages
+from app.config.helper import get_env_or_tenant_optional_secret
 from app.exceptions.admin import AdminError, AdminForbidden, AdminUnauthorized, AdminUpstreamError, coded
 
 # auto_error=False: with True FastAPI raises HTTPException(403), which main.py rewrites to 401
@@ -51,7 +52,7 @@ class AdminUser:
 def _verify_signature(token: str) -> None:
     """Cheap local check before the network call; skipped when SUPABASE_JWT_SECRET is not set
     (projects on asymmetric signing keys). Supabase Auth's get_user stays the authority."""
-    secret = os.getenv("SUPABASE_JWT_SECRET")
+    secret = get_env_or_tenant_optional_secret("SUPABASE_JWT_SECRET")
     if not secret:
         return
     jwt.decode(token, secret, algorithms=["HS256"], audience="authenticated")
@@ -301,7 +302,7 @@ def _ended_session_refusal(token: str, ip: Optional[str], path: Optional[str]) -
     forged token learns is whether a session id it already knows was revoked."""
     if not token:
         return None
-    secret = os.getenv("SUPABASE_JWT_SECRET")
+    secret = get_env_or_tenant_optional_secret("SUPABASE_JWT_SECRET")
     try:
         if secret:
             claims = jwt.decode(token, secret, algorithms=["HS256"], audience="authenticated",

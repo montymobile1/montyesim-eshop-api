@@ -1,0 +1,38 @@
+{
+  "tenants": [
+    {
+      "guid": "11111111-1111-4111-8111-111111111111",
+      "status": "live",
+      "settings_version": 1,
+      "db_version": 1,
+      "hosts": ["api.tenant-a.example.com", "localhost:8000"],
+      "settings": {
+        "SUPABASE_URL": "https://tenant-a-fake.supabase.co",
+        "STRIPE_PUBLIC_KEY": "pk_test_fake_tenant_a"
+      },
+      "secrets": {
+        "SUPABASE_KEY": "fake-supabase-key-tenant-a",
+        "STRIPE_SECRET_KEY": "sk_test_fake_tenant_a",
+        "STRIPE_WEBHOOK_SECRET": "whsec_fake_tenant_a",
+        "RESELLER_ID": "fake-reseller-a"
+      }
+    },
+    {
+      "guid": "22222222-2222-4222-8222-222222222222",
+      "status": "suspended",
+      "settings_version": 1,
+      "db_version": 1,
+      "hosts": ["api.tenant-b.example.com"],
+      "settings": {
+        "SUPABASE_URL": "https://tenant-b-fake.supabase.co",
+        "STRIPE_PUBLIC_KEY": "pk_test_fake_tenant_b"
+      },
+      "secrets": {
+        "SUPABASE_KEY": "fake-supabase-key-tenant-b",
+        "STRIPE_SECRET_KEY": "sk_test_fake_tenant_b",
+        "STRIPE_WEBHOOK_SECRET": "whsec_fake_tenant_b",
+        "RESELLER_ID": "fake-reseller-b"
+      }
+    }
+  ]
+}

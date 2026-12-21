@@ -12,7 +12,7 @@ from pydantic import EmailStr
 from supabase import create_client, Client
 from supabase.lib.client_options import SyncClientOptions
 
-from app.config.helper import get_config, get_secret
+from app.config.helper import MissingSecretError, get_config, get_secret
 from app.services.integration.dcb_service import DCBService
 from app.services.integration.esim_hub_service import EsimHubService
 
@@ -38,12 +38,24 @@ SMTP_USE_TLS = os.getenv("SMTP_USE_TLS", "false").lower() in ("true", "1", "yes"
 USERNAME = os.getenv("SMTP_USERNAME", "<EMAIL>")
 PASSWORD = os.getenv("SMTP_PASSWORD", "<PASSWORD>")
 
-if not any([SUPABASE_URL, SUPABASE_KEY, STRIPE_PUBLIC_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_SECRET_KEY]):
+
+def _env_mode() -> bool:
+    """True in single-tenant mode (TENANT_PROVIDER=env, the default): every function here then behaves exactly as
+    before. Imported lazily to keep app.config free of import cycles with app.tenancy."""
+    from app.tenancy import is_env_mode
+    return is_env_mode()
+
+
+if not any([SUPABASE_URL, SUPABASE_KEY, STRIPE_PUBLIC_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_SECRET_KEY]) and _env_mode():
     logger.error(
         "missing environment variables: SUPABASE_URL,SUPABASE_KEY,STRIPE_PUBLIC_KEY,STRIPE_WEBHOOK_SECRET,STRIPE_SECRET_KEY are required to run the project")
 
 
 def validate_required_env_vars():
+    if not _env_mode():
+        # Multi-tenant mode: the shared backend has no per-client environment; each tenant's values come from
+        # the tenant provider and a missing one fails on use (MissingSecretError naming the key).
+        return
     required_vars = {
         "SUPABASE_URL": SUPABASE_URL,
         "SUPABASE_KEY": SUPABASE_KEY,
@@ -63,12 +75,47 @@ def validate_required_env_vars():
 validate_required_env_vars()
 
 
+def _tenant_supabase_values(tenant) -> tuple[str, str]:
+    """(SUPABASE_URL setting, SUPABASE_KEY secret) of a tenant. Errors name the key, never a value."""
+    url = tenant.setting("SUPABASE_URL")
+    if not url:
+        raise MissingSecretError(f"SUPABASE_URL is not set for tenant {tenant.guid}")
+    return url, tenant.secret("SUPABASE_KEY")
+
+
+def _new_supabase_client(url: str, key: str) -> Client:
+    return create_client(url, key, options=SyncClientOptions(auto_refresh_token=False))
+
+
 def supabase_client(url: str = None, key: str = None) -> Client:
+    """A new Supabase client on every call (as before), so callers may open a user session on it (sign-in,
+    verify_otp, refresh_session, sign_up, sign_out) without affecting any other request.
+
+    Without url/key: the environment's project in single-tenant mode, the current tenant's project in
+    multi-tenant mode (NoTenantError when no tenant is set: never another tenant's project).
+    """
     if url and key:
         return create_client(url, key,
                              options=SyncClientOptions(auto_refresh_token=False))
+    if not _env_mode():
+        from app.tenancy import current_tenant
+        return _new_supabase_client(*_tenant_supabase_values(current_tenant()))
     return create_client(SUPABASE_URL, SUPABASE_KEY,
                          options=SyncClientOptions(auto_refresh_token=False))
+
+
+def shared_supabase_client() -> Client:
+    """The current tenant's Supabase client, built once per tenant and shared by every request (multi-tenant mode).
+
+    Only for session-free calls with the service key (table / rpc / storage / auth.get_user(jwt) /
+    auth.admin.*). NEVER open or change a session on it (auth.sign_in_*, verify_otp, refresh_session, sign_up,
+    sign_out, set_session) nor call schema() on it: that state would leak to other requests. Use
+    supabase_client() for those. Single-tenant mode: exactly supabase_client() (a new client per call).
+    """
+    if _env_mode():
+        return supabase_client()
+    from app.tenancy import tenant_resource
+    return tenant_resource("supabase", lambda tenant: _new_supabase_client(*_tenant_supabase_values(tenant)))
 
 
 def esim_hub_service_instance():
@@ -99,9 +146,14 @@ def link_aja_service_instance() -> "LinkAjaService":
 def get_auth_user_banned_until(user_id: str) -> str | None:
     # The gotrue client's pydantic User model drops the banned_until field,
     # so it has to be read from the raw admin API response.
+    if _env_mode():
+        url, key = SUPABASE_URL, SUPABASE_KEY
+    else:
+        from app.tenancy import current_tenant
+        url, key = _tenant_supabase_values(current_tenant())
     response = httpx.get(
-        f"{SUPABASE_URL}/auth/v1/admin/users/{user_id}",
-        headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
+        f"{url}/auth/v1/admin/users/{user_id}",
+        headers={"apikey": key, "Authorization": f"Bearer {key}"},
         timeout=10,
     )
     response.raise_for_status()

@@ -1,7 +1,8 @@
-import os
 from typing import List, Optional
 
 from pydantic import BaseModel, ConfigDict, field_validator
+
+from app.config.helper import get_env_or_tenant_setting
 
 
 class CountryDTO(BaseModel):
@@ -63,7 +64,7 @@ class BundleDTO(BaseModel):
     @field_validator("icon", mode="after")
     @classmethod
     def update_icon(cls, value, values):
-        SUPABASE_URL = os.getenv("SUPABASE_URL")
+        SUPABASE_URL = get_env_or_tenant_setting("SUPABASE_URL")
         bundle_data = values.data
         if bundle_data['bundle_category'].type == "GLOBAL":
             return f"{SUPABASE_URL}/storage/v1/object/public/media/region/global.png"

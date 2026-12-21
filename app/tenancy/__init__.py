@@ -16,11 +16,17 @@ from typing import Mapping, Optional
 from app.tenancy.context import bind_current_tenant, current_tenant, tenant_scope
 from app.tenancy.models import (EnvTenantConfig, NoTenantError, TenantConfig, TenantNotFoundError,
                                 TenantStatus)
+from app.tenancy.resources import reset_tenant_resources, tenant_resource
 from app.tenancy.providers import (EnvTenantProvider, TenantConfigProvider, get_tenant_provider,
                                    set_tenant_provider)
 
 #: Key under which the tenant GUID is stored in a payment's metadata (Stripe, LinkAja, Click, ...).
 TENANT_METADATA_KEY = "tenant_guid"
+
+
+def is_env_mode() -> bool:
+    """True in single-tenant mode (TENANT_PROVIDER=env, the default): code must then behave exactly as before."""
+    return isinstance(get_tenant_provider(), EnvTenantProvider)
 
 
 def get_tenant_setting(key: str, default: Optional[str] = None) -> Optional[str]:
@@ -93,9 +99,12 @@ __all__ = [
     "get_tenant_provider",
     "get_tenant_secret",
     "get_tenant_setting",
+    "is_env_mode",
+    "reset_tenant_resources",
     "resolve_tenant_for_callback",
     "set_tenant_provider",
     "tenant_guid_from_metadata",
     "tenant_payment_metadata",
+    "tenant_resource",
     "tenant_scope",
 ]
