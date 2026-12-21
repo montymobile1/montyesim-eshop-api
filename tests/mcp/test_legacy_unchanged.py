@@ -26,7 +26,6 @@ UNTOUCHED_FILES = [
     "app/api/v1/user_bundle.py",
     "app/api/v1/user_wallet.py",
     "app/api/v1/callback.py",
-    "app/api/v1/authentication.py",
     "app/dependencies/security.py",
     "app/schemas/bundle.py",
     "app/config/constants.py",
@@ -37,6 +36,19 @@ UNTOUCHED_FILES = [
     "app/main.py",
     "supabase_ddl.sql",
 ]
+
+#: app/api/v1/authentication.py is untouched apart from exactly one change: the hCaptcha check on POST /tmp-login
+#: (one import, and Depends(require_captcha) added to that one route's dependencies). It does nothing unless
+#: HCAPTCHA_ENABLED is "true" in the environment. Any other line removed or added fails.
+AUTHENTICATION_FILE = "app/api/v1/authentication.py"
+AUTHENTICATION_ALLOWED_REMOVED = {
+    '@router.post("/tmp-login", response_model=Response[AuthResponseDTO], dependencies=[Depends(device_token)])',
+}
+AUTHENTICATION_ALLOWED_ADDED = {
+    "from app.dependencies.captcha import require_captcha",
+    '@router.post("/tmp-login", response_model=Response[AuthResponseDTO], '
+    'dependencies=[Depends(device_token), Depends(require_captcha)])',
+}
 
 #: Every MCP-only module. Nothing outside this list may mention an MCP flag.
 MCP_MODULES = {
@@ -93,6 +105,16 @@ def test_legacy_source_file_is_unmodified(relative_path):
     assert git_diff(relative_path).strip() == "", f"{relative_path} was modified"
 
 
+def test_authentication_changes_only_by_the_tmp_login_captcha_check():
+    """authentication.py: the /tmp-login captcha dependency and its import, nothing else."""
+    diff = git_diff(AUTHENTICATION_FILE)
+    lines = [line for line in diff.splitlines() if not line.startswith(("---", "+++"))]
+    removed = {line[1:] for line in lines if line.startswith("-")}
+    added = {line[1:] for line in lines if line.startswith("+")}
+    assert removed <= AUTHENTICATION_ALLOWED_REMOVED, sorted(removed - AUTHENTICATION_ALLOWED_REMOVED)
+    assert added <= AUTHENTICATION_ALLOWED_ADDED, sorted(added - AUTHENTICATION_ALLOWED_ADDED)
+
+
 def test_legacy_tests_are_unmodified():
     """The existing test suite is unchanged, so its results are comparable."""
     assert git_diff("tests/services", "tests/conftest.py", "tests/mocks.py").strip() == ""
@@ -108,6 +130,8 @@ def test_only_expected_files_were_modified():
         "app/config/utils.py",
         # One additive router registration.
         "app/api/v1/__init__.py",
+        # The hCaptcha check on POST /tmp-login only (test_authentication_changes_only_by_the_tmp_login_captcha_check).
+        AUTHENTICATION_FILE,
         # Additive translation keys and documented environment variables.
         "locales/en.json",
         "locales/ar.json",
