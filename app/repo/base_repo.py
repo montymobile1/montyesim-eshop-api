@@ -2,20 +2,59 @@ from typing import TypeVar, Generic, Type, List, Optional
 
 from pydantic import BaseModel
 
-from app.config.config import supabase_client
+from app.config.config import shared_supabase_client, supabase_client
 from app.config.db import DatabaseTables
 from app.exceptions import DatabaseException
 
 T = TypeVar("T", bound=BaseModel)
 
 
+def _env_mode() -> bool:
+    # Imported lazily, like app.config.config does, to keep the repositories free of import cycles.
+    from app.tenancy import is_env_mode
+    return is_env_mode()
+
+
+class _TenantBound:
+    """`client` / `table` of a repository built in multi-tenant mode: resolved on every use from the current
+    tenant (its shared, session-free Supabase client), so a repository created at import (outside any tenant)
+    serves each request with that request's tenant database.
+
+    A non-data descriptor: a value stored on the instance (single-tenant mode, where __init__ sets client and
+    table exactly as before, or a test assigning a mock) always wins over it.
+    """
+
+    def __init__(self, attribute: str):
+        self.attribute = attribute
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        table_name = instance.__dict__.get("_tenant_table_name")
+        if table_name is None:
+            # Single-tenant mode and the attribute was never set (as before: no such attribute).
+            raise AttributeError(self.attribute)
+        client = shared_supabase_client()
+        return client if self.attribute == "client" else client.table(table_name)
+
+
 class BaseRepository(Generic[T]):
     # Static class variable to hold the singleton supabase client
 
+    # Multi-tenant mode only (see _TenantBound); single-tenant mode stores both on the instance in __init__.
+    client = _TenantBound("client")
+    table = _TenantBound("table")
+
     def __init__(self, table_name: DatabaseTables, model: Type[T]):
 
-        self.client = supabase_client()
-        self.table = self.client.table(table_name)
+        if _env_mode():
+            self.client = supabase_client()
+            self.table = self.client.table(table_name)
+        else:
+            # Multi-tenant mode: no tenant is known here (repositories are often built at import); client and
+            # table resolve from the current tenant on each use. Only session-free calls (table, rpc) are made
+            # on a repository client, so the tenant's shared client is safe here.
+            self._tenant_table_name = table_name
         self.model = model
 
     def select(self, tables: dict, where: dict = (), filters: dict = (), limit: int = 1000, offset: int = 0,

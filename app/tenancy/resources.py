@@ -19,7 +19,9 @@ T = TypeVar("T")
 
 # (tenant guid, resource name) -> (settings_version it was built for, object)
 _resources: dict[tuple[str, str], tuple[int, Any]] = {}
-_lock = threading.Lock()
+# Reentrant: a factory may itself use another resource of the same tenant (e.g. the DCB service reads the
+# tenant's app_config through its shared Supabase client, also a tenant resource) while this lock is held.
+_lock = threading.RLock()
 
 
 def tenant_resource(name: str, factory: Callable[[TenantConfig], T]) -> T:

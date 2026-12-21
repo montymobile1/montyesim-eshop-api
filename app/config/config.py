@@ -141,7 +141,14 @@ def esim_hub_service_instance():
             base_url=os.getenv("ESIM_HUB_BASE_URL"),
             api_key=get_secret("ESIM_HUB_API_KEY"),
             tenant_key=os.getenv("ESIM_HUB_TENANT_KEY"))
-    # Multi-tenant mode: every value of the instance is the current tenant's, read once here.
+    # Multi-tenant mode: a stand-in that runs every call on the CURRENT tenant's instance (built once per tenant
+    # by _tenant_esim_hub_service), so services built at import (outside any tenant) work for every tenant.
+    from app.tenancy.proxy import tenant_bound
+    return tenant_bound("esim_hub_service", _tenant_esim_hub_service)
+
+
+def _tenant_esim_hub_service(tenant=None) -> EsimHubService:
+    """Multi-tenant mode: the current tenant's eSIM Hub service; every value is the tenant's, read once here."""
     return EsimHubService(
         base_url=get_env_or_tenant_setting("ESIM_HUB_BASE_URL"),
         api_key=get_secret("ESIM_HUB_API_KEY"),
@@ -151,6 +158,15 @@ def esim_hub_service_instance():
 
 
 def dcb_service_instance() -> DCBService:
+    if not _env_mode():
+        # Multi-tenant mode: a stand-in for the CURRENT tenant's DCB service. The provider class is chosen from
+        # the tenant's own DEFAULT_DCB_PROVIDER (app_config) when the tenant first uses DCB, not at import.
+        from app.tenancy.proxy import tenant_bound
+        return tenant_bound("dcb_service", lambda tenant: _build_dcb_service())
+    return _build_dcb_service()
+
+
+def _build_dcb_service() -> DCBService:
     provider = get_config("DEFAULT_DCB_PROVIDER", "NONE").upper()
     if provider == "MONTY":
         from app.services.integration.monty_dcb import MontyDCBService

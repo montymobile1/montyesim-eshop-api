@@ -74,7 +74,11 @@ def clean(monkeypatch):
 
 @pytest.fixture
 def multi():
+    # Wave 3a: the eSIM Hub / DCB factories build each tenant's instance once (tenant_resource): start clean.
+    reset_tenant_resources()
     set_tenant_provider(MultiProvider(TENANT_A, TENANT_B, TENANT_NO_SMTP))
+    yield
+    reset_tenant_resources()
 
 
 @pytest.fixture
@@ -181,16 +185,16 @@ def test_env_mode_hub_factory_reads_env(monkeypatch):
 
 
 def test_each_tenant_hub_instance_holds_its_own_values(multi):
-    with tenant_scope(TENANT_A):
-        hub_a = config_module.esim_hub_service_instance()
-    with tenant_scope(TENANT_B):
-        hub_b = config_module.esim_hub_service_instance()
-    for hub, t in ((hub_a, "a"), (hub_b, "b")):
-        assert hub._EsimHubService__base_url == f"https://hub-{t}"
-        assert hub._EsimHubService__api_key == f"hub-key-{t}"
-        assert hub._EsimHubService__tenant_key == f"hub-tenant-{t}"
-        assert hub._EsimHubService__url("ESIM_HUB_BASE_URL2") == f"https://hub2-{t}"
-        assert hub._EsimHubService__url("ESIM_HUB_CONSUMPTION_API_URL") == f"https://cons-{t}"
+    # Wave 3a: the factory returns a stand-in that resolves the current tenant's instance on each use, so the
+    # values are checked inside each tenant's scope.
+    for tenant, t in ((TENANT_A, "a"), (TENANT_B, "b")):
+        with tenant_scope(tenant):
+            hub = config_module.esim_hub_service_instance()
+            assert hub._EsimHubService__base_url == f"https://hub-{t}"
+            assert hub._EsimHubService__api_key == f"hub-key-{t}"
+            assert hub._EsimHubService__tenant_key == f"hub-tenant-{t}"
+            assert hub._EsimHubService__url("ESIM_HUB_BASE_URL2") == f"https://hub2-{t}"
+            assert hub._EsimHubService__url("ESIM_HUB_CONSUMPTION_API_URL") == f"https://cons-{t}"
 
 
 def test_hub_requests_use_the_tenant_urls_and_headers(multi):
@@ -213,9 +217,8 @@ def test_hub_requests_use_the_tenant_urls_and_headers(multi):
             response.json.return_value = {"success": True}
             return response
 
-    with tenant_scope(TENANT_B):
-        hub = config_module.esim_hub_service_instance()
-    with patch("app.services.integration.esim_hub_service.httpx.AsyncClient", Client):
+    hub = config_module.esim_hub_service_instance()  # wave 3a: resolves the current tenant's instance on use
+    with tenant_scope(TENANT_B), patch("app.services.integration.esim_hub_service.httpx.AsyncClient", Client):
         assert asyncio.run(hub.check_bundle_applicable("bundle-1")) is True
     url, headers = captured[0]
     assert url.startswith("https://hub2-b")
@@ -225,8 +228,9 @@ def test_hub_requests_use_the_tenant_urls_and_headers(multi):
 def test_hub_tenant_key_is_required_in_multi_tenant_mode(multi):
     tenant = TenantConfig(guid="tenant-d", secrets={"ESIM_HUB_API_KEY": "k"})
     with tenant_scope(tenant):
+        hub = config_module.esim_hub_service_instance()  # wave 3a: the tenant's instance is built on first use
         with pytest.raises(MissingSecretError, match="ESIM_HUB_TENANT_KEY"):
-            config_module.esim_hub_service_instance()
+            hub.check_bundle_applicable
 
 
 # --- DCB ----------------------------------------------------------------------------------------------------
@@ -252,16 +256,17 @@ def test_env_mode_dcb_values(monkeypatch):
 
 
 def test_each_tenant_monty_dcb_values(multi):
+    # Wave 3a: one stand-in; each tenant's MontyDCBService is built (and its provider chosen) on first use.
+    dcb = config_module.dcb_service_instance()
     with _provider("MONTY"):
         with tenant_scope(TENANT_A):
-            a = config_module.dcb_service_instance()
+            a = (dcb.get_send_otp_url(), dcb._MontyDCBService__username, dcb._MontyDCBService__password,
+                 dcb._MontyDCBService__sender_id, dcb._MontyDCBService__data_coding)
         with tenant_scope(TENANT_B):
-            b = config_module.dcb_service_instance()
-    assert (a.get_send_otp_url(), a._MontyDCBService__username, a._MontyDCBService__password,
-            a._MontyDCBService__sender_id, a._MontyDCBService__data_coding) == \
-           ("https://sms-a", "dcb-user-a", "dcb-pass-a", "SENDER-A", "8")
-    assert (b.get_send_otp_url(), b._MontyDCBService__username, b._MontyDCBService__password,
-            b._MontyDCBService__sender_id, b._MontyDCBService__data_coding) == ("", "", "", "", "0")
+            b = (dcb.get_send_otp_url(), dcb._MontyDCBService__username, dcb._MontyDCBService__password,
+                 dcb._MontyDCBService__sender_id, dcb._MontyDCBService__data_coding)
+    assert a == ("https://sms-a", "dcb-user-a", "dcb-pass-a", "SENDER-A", "8")
+    assert b == ("", "", "", "", "0")
 
 
 def test_hub_dcb_tenant_header(multi, monkeypatch):

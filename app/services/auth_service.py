@@ -15,7 +15,7 @@ from app.config.config import authenticate, supabase_client, dcb_service_instanc
     is_user_banned
 from app.config.constants import ErrorMessages, OtpChannelEnum
 from app.config.db import ConfigKeysEnum
-from app.config.helper import get_config, get_secret, MissingSecretError
+from app.config.helper import _env_mode, get_config, get_secret, MissingSecretError
 from app.config.utils import truncate_two_decimals_decimal
 from app.exceptions import CustomException, BadRequestException
 from app.models.user import UserModel, UsersCopyModel
@@ -56,7 +56,8 @@ def review_account() -> tuple[str, str, str] | None:
     return email, pin, password
 
 
-if review_account() is None:
+# Multi-tenant mode: no tenant at import, so the review account (a per-tenant secret) is not checked here.
+if _env_mode() and review_account() is None:
     logger.warning(f"store-review account disabled: {', '.join(REVIEW_ACCOUNT_ENV)} are not all set")
 
 
