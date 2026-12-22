@@ -96,6 +96,13 @@ def link_aja_service_instance() -> "LinkAjaService":
     return LinkAjaService()
 
 
+def click_service_instance() -> "ClickService":
+    # Imported lazily and built from the current configuration at call time, so a
+    # deployment that does not use Click is completely unaffected.
+    from app.services.integration.click import ClickService
+    return ClickService()
+
+
 def get_auth_user_banned_until(user_id: str) -> str | None:
     # The gotrue client's pydantic User model drops the banned_until field,
     # so it has to be read from the raw admin API response.

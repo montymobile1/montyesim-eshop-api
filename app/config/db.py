@@ -32,6 +32,7 @@ class PaymentTypeEnum(StrEnum):
     WALLET = "Wallet"
     DCB = "DCB"
     LINK_AJA = "LinkAja"
+    CLICK = "Click"
 
 
 class PromotionStatusEnum(StrEnum):

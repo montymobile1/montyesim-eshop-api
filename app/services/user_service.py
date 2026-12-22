@@ -11,7 +11,7 @@ from loguru import logger
 from soupsieve.util import lower
 
 from app.config.config import esim_hub_service_instance, generate_otp, dcb_service_instance, supabase_client, \
-    link_aja_service_instance
+    link_aja_service_instance, click_service_instance
 from app.config.constants import ErrorMessages, PaymentStatusEnum, UserWalletTransactionSource
 from app.config.db import DatabaseTables, PaymentTypeEnum, ConfigKeysEnum
 from app.config.helper import get_config
@@ -36,6 +36,7 @@ from app.services.order_refund_service import OrderRefundService, RefundResult
 from app.services import link_aja_status_on_read
 from app.services.integration.link_aja import LinkAjaPaymentRequest, embed_order_data, embed_top_up_iccid, \
     read_top_up_iccid
+from app.services.integration import click as click_payment
 from app.services.promotion_service import PromotionService
 from app.services.task_executor import TaskExecutor
 from app.services.user_wallet_service import UserWalletService
@@ -54,6 +55,7 @@ class UserBundleService:
         self.__bundle_service = BundleService()
         self.__dcb_service = dcb_service_instance()
         self.__link_aja_service = link_aja_service_instance()
+        self.__click_service = click_service_instance()
         self.__currency_service = CurrencyService()
         self.__user_repo = UserRepo()
         self.__task_executor = TaskExecutor()
@@ -143,6 +145,8 @@ class UserBundleService:
                                                     x_currency=x_currency)
         elif payment_type == PaymentTypeEnum.LINK_AJA:
             return await self.__handle_link_aja_payment(user=user, order=order, bundle=bundle)
+        elif payment_type == PaymentTypeEnum.CLICK:
+            return await self.__handle_click_payment(user=user, order=order)
         else:
             raise CustomException(code=400, name=ErrorMessages.INVALID_PAYMENT_TYPE,
                                   details=f"Payment type {payment_type} is not supported")
@@ -224,6 +228,15 @@ class UserBundleService:
                 user=user,
                 order=order,
                 bundle=bundle,
+                top_up_iccid=assign_top_up_request.iccid
+            )
+
+        # Click only while CLICK_ENABLED is on; with the flag off a Click top-up
+        # falls through to INVALID_PAYMENT_TYPE, as for any unknown type.
+        elif payment_type == PaymentTypeEnum.CLICK and self.__click_service.is_enabled():
+            return await self.__handle_click_payment(
+                user=user,
+                order=order,
                 top_up_iccid=assign_top_up_request.iccid
             )
 
@@ -879,6 +892,73 @@ class UserBundleService:
                                          payment_url_expires_in=(config.payment_url_ttl_seconds
                                                                  if payment.payment_url else None))
         return ResponseHelper.success_data_response(response, 0)
+
+    async def __handle_click_payment(self, user: UserModel, order: UserOrderModel,
+                                     top_up_iccid: Optional[str] = None) -> Response[PaymentIntentResponse]:
+        """Start a Click payment for an already-created pending order (step 1 of the Click flow).
+
+        What happens:
+          1. Gate: CLICK_ENABLED and the Click configuration. On failure the order is
+             marked failed, so it can never be paid later.
+          2. Top-up only: the iccid must be one of the user's eSIMs, checked before the
+             customer is sent to Click, so nobody pays for a top-up we cannot deliver.
+          3. Quote the UZS amount and SAVE it on the order (bundle_data, key
+             "click_payment") before returning the link. Click's Prepare / Complete
+             requests are checked against this saved amount, never against a new conversion.
+          4. Return the Click payment link in PaymentIntentResponse.payment_url (the same
+             field LinkAja uses), so the app needs no new response shape.
+
+        Nothing is sent to Click and nothing is provisioned here. The order stays
+        pending until Click's Complete request confirms the payment (step 2).
+        """
+        logger.info(f"handle_click_payment request for order {order.id} user {user.id}")
+
+        try:
+            self.__click_service.ensure_payments_available()
+        except click_payment.ClickException:
+            logger.warning(f"rejecting Click payment for order {order.id}: Click is disabled or not configured")
+            self.__mark_order_failed(order)
+            raise
+
+        if top_up_iccid is not None and not self.__user_profile_repo.get_first_by(
+                {"user_id": user.id, "iccid": top_up_iccid}):
+            logger.warning(f"rejecting Click top-up order {order.id}: the iccid is not one of the user's eSIMs")
+            self.__mark_order_failed(order)
+            raise BadRequestException(details="This ICCID is not linked to this user")
+
+        amount_minor_units = int(order.modified_amount if order.modified_amount is not None else order.amount)
+        try:
+            quote = self.__click_service.quote_amount(amount_minor_units, order.currency)
+        except click_payment.ClickException:
+            # No usable exchange rate: this order can never be paid, so it must not stay pending.
+            logger.warning(f"rejecting Click payment for order {order.id}: the UZS amount cannot be computed")
+            self.__mark_order_failed(order)
+            raise
+
+        try:
+            bundle_data = click_payment.embed_order_data(order.bundle_data, quote)
+            if top_up_iccid is not None:
+                bundle_data = click_payment.embed_top_up_iccid(bundle_data, top_up_iccid)
+        except ValueError as exc:
+            raise CustomException(code=400, name=ErrorMessages.REQUEST_FAILED,
+                                  details=f"Order {order.id} cannot carry the Click amount: {exc}") from exc
+        self.__user_order_repo.update_by(where={"id": order.id}, data={"bundle_data": bundle_data})
+        order.bundle_data = bundle_data
+
+        payment_url = self.__click_service.payment_link(order.id, quote)
+        logger.info(f"Click payment link created for order {order.id}: {quote.amount} {quote.currency} "
+                    f"(rate {quote.usd_to_uzs_rate} from {quote.rate_source})")
+
+        response = PaymentIntentResponse(order_id=order.id,
+                                         payment_status=PaymentStatusEnum.PENDING,
+                                         payment_url=payment_url)
+        return ResponseHelper.success_data_response(response, 0)
+
+    def __mark_order_failed(self, order: UserOrderModel) -> None:
+        """Mark an order that can never be paid as failed, so it is not left pending."""
+        self.__user_order_repo.update_by(where={"id": order.id},
+                                         data={"payment_status": OrderStatusEnum.FAILURE,
+                                               "order_status": OrderStatusEnum.FAILURE})
 
     async def __handle_card_payment(self, user: UserModel, order: UserOrderModel, device_id: str,
                                     assign_request: AssignRequest | None, rule_id: str,

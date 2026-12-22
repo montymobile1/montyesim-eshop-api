@@ -66,9 +66,9 @@ ADMIN_PATH_PREFIX = "/api/v1/admin/"
 LINKAJA_SCHEMA_PROPERTIES = {
     "PaymentIntentResponse": {"payment_url", "payment_url_expires_in"},
 }
-#: Enum values LinkAja appended to existing schemas. Existing values keep their order.
+#: Enum values LinkAja and then Click appended to existing schemas. Existing values keep their order.
 LINKAJA_ENUM_VALUES = {
-    "PaymentTypeEnum": ["LinkAja"],
+    "PaymentTypeEnum": ["LinkAja", "Click"],
 }
 #: Properties the config allowlist story made nullable (a computed /configurations value can be null);
 #: still required, string otherwise.

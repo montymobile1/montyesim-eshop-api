@@ -90,6 +90,8 @@
   "LINKAJA_CALLBACK_UNVERIFIED": "تعذر التحقق من إشعار LinkAja.",
   "LINKAJA_ORDER_NOT_FOUND": "تعذر العثور على الطلب الخاص بعملية الدفع عبر LinkAja.",
   "LINKAJA_CALLBACK_INVALID": "تم رفض إشعار LinkAja.",
+  "CLICK_DISABLED": "مدفوعات Click غير متاحة.",
+  "CLICK_CONFIGURATION_INVALID": "مدفوعات Click غير متاحة مؤقتًا. يرجى استخدام طريقة دفع أخرى.",
   "ADMIN_UNAUTHORIZED": "جلستك غير موجودة أو منتهية. يرجى تسجيل الدخول مرة أخرى.",
   "ADMIN_FORBIDDEN": "ليس لديك صلاحية لتنفيذ هذا الإجراء.",
   "ADMIN_NOT_FOUND": "السجل المطلوب غير موجود.",

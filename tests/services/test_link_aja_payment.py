@@ -206,7 +206,7 @@ def test_existing_payment_type_values_are_unchanged():
     assert PaymentTypeEnum.CARD == "Card"
     assert PaymentTypeEnum.WALLET == "Wallet"
     assert PaymentTypeEnum.DCB == "DCB"
-    assert {p.value for p in PaymentTypeEnum} == {"Card", "Wallet", "DCB", "LinkAja"}
+    assert {p.value for p in PaymentTypeEnum} == {"Card", "Wallet", "DCB", "LinkAja", "Click"}
 
 
 def test_assign_request_accepts_link_aja():
