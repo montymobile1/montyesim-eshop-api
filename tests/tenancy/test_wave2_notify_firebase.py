@@ -37,9 +37,6 @@ class MultiProvider:
         return self.tenants.get(guid)
 
 
-    def get_by_reseller_id(self, reseller_id):
-        return None
-
     def list_live(self):
         return list(self.tenants.values())
 

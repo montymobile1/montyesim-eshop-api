@@ -1,7 +1,12 @@
-"""SaaS wave 2: MM Hub callbacks find their tenant from the reseller ID (multi-tenant mode only).
+"""SaaS: MM Hub callbacks run for the tenant named by their URL (multi-tenant mode only).
 
-The real router of app/api/v1/callback.py is mounted on a small app with a fake CallbackService, so no network,
-Supabase or MM Hub is reached.
+Lead decision: each client registers its callback URLs with the tenant in them, e.g.
+/t/{tenant_guid}/api/v1/callback/plan_status_callback. The middleware (app/tenancy/middleware.py) strips the
+prefix and runs the request inside that tenant; there is no reseller-ID lookup. A callback without the prefix is
+refused (400 tenant_required). Env mode: the routes run exactly as before.
+
+The real router of app/api/v1/callback.py is mounted behind the real middleware on a small app with a fake
+CallbackService, so no network, Supabase or MM Hub is reached.
 """
 
 import pytest
@@ -11,7 +16,9 @@ from fastapi.testclient import TestClient
 from starlette.responses import JSONResponse
 
 from app.schemas.response import ResponseHelper
-from app.tenancy import TenantConfig, TenantStatus, current_tenant, get_tenant_provider, set_tenant_provider
+from app.tenancy import (NoTenantError, TenantConfig, TenantStatus, current_tenant, get_tenant_provider,
+                         set_tenant_provider)
+from app.tenancy.middleware import TenantMiddleware
 from app.tenancy.registry import TenantRegistry
 
 A = TenantConfig(guid="tenant-a", secrets={"RESELLER_ID": "res-a"})
@@ -26,10 +33,6 @@ class Source:
 
     def get(self, guid):
         return self.tenants.get(guid)
-
-
-    def get_by_reseller_id(self, reseller_id):
-        return next((t for t in self.tenants.values() if t.reseller_id == reseller_id), None)
 
     def list_live(self):
         return [t for t in self.tenants.values() if t.is_live]
@@ -110,6 +113,7 @@ def fake(monkeypatch):
 def client(fake):
     app = FastAPI()
     app.include_router(callback.router, prefix="/api/v1/callback")
+    app.add_middleware(TenantMiddleware)
 
     @app.exception_handler(HTTPException)
     async def http_error(request, exc):  # same shape as app/main.py
@@ -124,96 +128,71 @@ def multi():
     set_tenant_provider(TenantRegistry(Source(A, B, SUSPENDED, ARCHIVED)))
 
 
+HUB_CALLS = [
+    ("plan_status_callback", {"json": {"order_id": "o", "iccid": "i"}}, "plan"),
+    ("bundle/sync-all?page_index=3", {}, "sync-all"),
+    ("bundle/sync-one", {"json": {"bundle_id": "b1"}}, "sync-one"),
+    ("bundle/sync-one-by-id/9", {}, "sync-one-by-id"),
+    ("currency/exchange_rate", {"json": {"newRate": 2}}, "exchange-rate"),
+]
+
+
 # ---------- env mode: unchanged ----------
 
-def test_env_mode_routes_run_as_before_without_any_resolution(client, fake, monkeypatch):
-    def boom(**kwargs):
-        raise AssertionError("no tenant resolution in env mode")
-
-    monkeypatch.setattr(callback, "resolve_tenant_for_callback", boom)
-    assert client.post("/api/v1/callback/plan_status_callback", json={"order_id": "o", "iccid": "i"}).status_code == 200
-    assert client.post("/api/v1/callback/bundle/sync-all").status_code == 200
-    assert client.post("/api/v1/callback/bundle/sync-one", json={"bundle_id": "b"}).status_code == 200
-    assert client.post("/api/v1/callback/bundle/sync-one-by-id/42").status_code == 200
-    assert client.post("/api/v1/callback/currency/exchange_rate",
-                       json={"resellerId": "anything", "newRate": 1}).status_code == 200
-    names = [c[0] for c in fake.calls]
-    assert names == ["plan", "sync-all", "sync-one", "sync-one-by-id", "exchange-rate"]
+def test_env_mode_routes_run_as_before(client, fake):
+    for path, kwargs, _ in HUB_CALLS:
+        assert client.post(f"/api/v1/callback/{path}", **kwargs).status_code == 200
+    assert [c[0] for c in fake.calls] == [name for _, _, name in HUB_CALLS]
     env_guid = get_tenant_provider().default_tenant().guid
     assert all(c[1] == env_guid for c in fake.calls)  # the env tenant, as before
 
 
-def test_env_mode_dependency_does_not_read_the_body(monkeypatch):
-    class NoBody:
-        async def json(self):
-            raise AssertionError("body read in env mode")
-
-    import asyncio
-    assert asyncio.run(callback.hub_tenant(NoBody())) is None
+def test_hub_routes_have_no_reseller_lookup():
+    assert not hasattr(callback, "hub_tenant")
 
 
 # ---------- multi-tenant mode ----------
 
-def test_exchange_rate_runs_for_the_tenant_of_resellerId(client, fake, multi):
-    r = client.post("/api/v1/callback/currency/exchange_rate", json={"resellerId": "res-b", "newRate": 2})
+@pytest.mark.parametrize("path,kwargs,name", HUB_CALLS)
+def test_each_hub_callback_runs_for_the_tenant_in_its_url(client, fake, multi, path, kwargs, name):
+    r = client.post(f"/t/tenant-b/api/v1/callback/{path}", **kwargs)
     assert r.status_code == 200
-    assert fake.calls == [("exchange-rate", "tenant-b", {"resellerId": "res-b", "newRate": 2})]  # body re-read ok
+    assert fake.calls[0][:2] == (name, "tenant-b")
 
 
-def test_sync_one_uses_snake_case_reseller_id(client, fake, multi):
-    r = client.post("/api/v1/callback/bundle/sync-one", json={"bundle_id": "b1", "reseller_id": "res-a"})
-    assert r.status_code == 200
-    assert fake.calls[0][:2] == ("sync-one", "tenant-a")
+def test_body_is_read_again_by_the_service(client, fake, multi):
+    client.post("/t/tenant-a/api/v1/callback/currency/exchange_rate", json={"resellerId": "res-b", "newRate": 2})
+    # The reseller ID in the body no longer picks the tenant: the URL does.
+    assert fake.calls == [("exchange-rate", "tenant-a", {"resellerId": "res-b", "newRate": 2})]
 
 
-@pytest.mark.parametrize("query", ["resellerId=res-b", "reseller_id=res-b"])
-def test_sync_all_takes_reseller_id_from_query_and_runs_sync_handler_in_scope(client, fake, multi, query):
-    r = client.post(f"/api/v1/callback/bundle/sync-all?page_index=3&{query}")
-    assert r.status_code == 200
-    assert fake.calls == [("sync-all", "tenant-b", "3")]
-
-
-def test_sync_one_by_id_and_plan_status(client, fake, multi):
-    assert client.post("/api/v1/callback/bundle/sync-one-by-id/9?resellerId=res-a").status_code == 200
-    assert client.post("/api/v1/callback/plan_status_callback",
-                       json={"order_id": "o", "iccid": "i", "resellerId": "res-b"}).status_code == 200
-    assert [c[:2] for c in fake.calls] == [("sync-one-by-id", "tenant-a"), ("plan", "tenant-b")]
-
-
-def test_body_wins_over_query(client, fake, multi):
-    client.post("/api/v1/callback/currency/exchange_rate?resellerId=res-a", json={"resellerId": "res-b"})
-    assert fake.calls[0][1] == "tenant-b"
+def test_sync_all_sync_handler_runs_in_scope(client, fake, multi):
+    assert client.post("/t/tenant-a/api/v1/callback/bundle/sync-all?page_index=3").status_code == 200
+    assert fake.calls == [("sync-all", "tenant-a", "3")]
 
 
 def test_suspended_tenant_still_gets_its_hub_callbacks(client, fake, multi):
-    assert client.post("/api/v1/callback/bundle/sync-all?resellerId=res-s").status_code == 200
+    assert client.post("/t/tenant-s/api/v1/callback/bundle/sync-all").status_code == 200
     assert fake.calls[0][1] == "tenant-s"
 
 
-@pytest.mark.parametrize("path,kwargs", [
-    ("/api/v1/callback/bundle/sync-all", {}),
-    ("/api/v1/callback/bundle/sync-one-by-id/1", {}),
-    ("/api/v1/callback/plan_status_callback", {"json": {"order_id": "o", "iccid": "i"}}),
-    ("/api/v1/callback/currency/exchange_rate", {"json": {"resellerId": "", "newRate": 1}}),
-    ("/api/v1/callback/bundle/sync-one", {"content": b"not json"}),
-])
-def test_missing_reseller_id_is_400_required(client, fake, multi, path, kwargs):
-    r = client.post(path, **kwargs)
+@pytest.mark.parametrize("path,kwargs,name", HUB_CALLS)
+def test_callback_without_the_tenant_prefix_is_400_required(client, fake, multi, path, kwargs, name):
+    r = client.post(f"/api/v1/callback/{path}?resellerId=res-a", **kwargs)
     assert r.status_code == 400
-    assert r.json()["message"] == callback.TENANT_RESELLER_ID_REQUIRED
+    assert r.json()["message"] == "tenant_required"
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("reseller", ["nobody", "res-x"])  # unknown, archived
-def test_unknown_or_archived_reseller_is_400_unknown(client, fake, multi, reseller):
-    r = client.post(f"/api/v1/callback/bundle/sync-all?resellerId={reseller}")
-    assert r.status_code == 400
-    assert r.json()["message"] == callback.TENANT_RESELLER_ID_UNKNOWN
+@pytest.mark.parametrize("guid", ["nobody", "tenant-x"])  # unknown, archived
+def test_unknown_or_archived_tenant_is_404(client, fake, multi, guid):
+    r = client.post(f"/t/{guid}/api/v1/callback/bundle/sync-all")
+    assert r.status_code == 404
+    assert r.json()["message"] == "tenant_not_found"
     assert fake.calls == []
 
 
 def test_scope_is_restored_after_the_call(client, fake, multi):
-    client.post("/api/v1/callback/bundle/sync-all?resellerId=res-a")
-    from app.tenancy import NoTenantError
+    client.post("/t/tenant-a/api/v1/callback/bundle/sync-all")
     with pytest.raises(NoTenantError):
         current_tenant()

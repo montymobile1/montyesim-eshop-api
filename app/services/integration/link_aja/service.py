@@ -44,7 +44,7 @@ from .dto import (
     map_provider_status,
 )
 from .order_data import LinkAjaOrderData
-from .return_url import notify_url_for_order, with_tenant_guid
+from .return_url import notify_url_for_order
 from .exceptions import (
     LinkAjaCallbackInvalidException,
     LinkAjaCallbackVerificationException,
@@ -339,19 +339,21 @@ class LinkAjaService:
     def _notify_url(self, payment_request: LinkAjaPaymentRequest) -> str:
         """urlParams[0].url: our notify URL with ?order_id=<order id>.
 
-        Multi-tenant mode: also &tenant_guid=<current tenant>. LinkAja POSTs the
-        notify to this URL and opens it for the customer's return (GET), so the
-        shared backend knows which tenant's public key verifies the notify and
-        which tenant's frontend to redirect to. The value is only a hint: the
-        notify is still verified with that tenant's key. Single-tenant mode: the
-        same URL as before.
+        Multi-tenant mode: the URL is the tenant's own LINKAJA_NOTIFY_URL (set in EM), which carries the tenant
+        (https://<api>/t/{tenant_guid}/api/v1/callback/linkaja). LinkAja POSTs the notify to it and opens it for
+        the customer's return (GET), and the middleware runs both inside that tenant. Nothing is added to it here;
+        a URL without this tenant's prefix is logged, because its notify would be refused. Single-tenant mode:
+        the same URL as before.
         """
         url = notify_url_for_order(payment_request.notify_url or self.config.notify_url,
                                    payment_request.merchant_order_id)
-        if _env_mode():
-            return url
-        from app.tenancy import current_tenant
-        return with_tenant_guid(url, current_tenant().guid)
+        if not _env_mode():
+            from app.tenancy import current_tenant
+            prefix = f"/t/{current_tenant().guid}/"
+            if prefix not in url:
+                logger.error(f"[LinkAja] LINKAJA_NOTIFY_URL of tenant {current_tenant().guid} does not contain "
+                             f"{prefix}: LinkAja's notify for order {payment_request.merchant_order_id} will be refused")
+        return url
 
     def _parse_create_payment(self, payload: dict) -> LinkAjaPaymentResult:
         """Response of §4.2 (p.12): responseCode 2005400, referenceNo, appRedirectUrl.

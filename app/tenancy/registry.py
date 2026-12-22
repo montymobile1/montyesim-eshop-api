@@ -3,8 +3,7 @@
   * a tenant found by GUID is kept TENANT_CACHE_TTL_SECONDS (default 300);
   * an unknown GUID is remembered as "not found" for TENANT_NOT_FOUND_TTL_SECONDS (default 30), so random
     GUIDs in a header do not hammer the source;
-  * concurrent first loads of the same GUID (or reseller ID) reach the source once (striped locks);
-  * reseller-ID lookups are cached too (they store the GUID, the tenant itself sits in the GUID cache);
+  * concurrent first loads of the same GUID reach the source once (striped locks);
   * invalidate(guid) / invalidate_all() drop cached entries and the tenant's built objects
     (reset_tenant_resources). An EM invalidation webhook calls invalidate(guid) when a client changes.
 
@@ -63,7 +62,6 @@ class TenantRegistry:
         self._mutex = threading.Lock()  # guards the dicts below (held briefly, never during a source call)
         self._stripes = [threading.Lock() for _ in range(_LOCK_STRIPES)]
         self._by_guid: dict[str, _Entry] = {}       # guid -> TenantConfig | None
-        self._by_reseller: dict[str, _Entry] = {}   # reseller id -> guid | None
         self._live: Optional[_Entry] = None         # list[TenantConfig]
 
     @property
@@ -105,21 +103,6 @@ class TenantRegistry:
     def _remember_tenant(self, tenant: TenantConfig) -> None:
         self._store(self._by_guid, tenant.guid, tenant)
 
-    def _lookup(self, table: dict[str, _Entry], kind: str, key: str,
-                load: Callable[[str], Optional[TenantConfig]]) -> Optional[TenantConfig]:
-        """Host / reseller lookups: cache key -> GUID, then the tenant through the GUID cache."""
-        guid = self._fresh(table, key)
-        if guid is _MISSING:
-            with self._stripe(kind, key):
-                guid = self._fresh(table, key)
-                if guid is _MISSING:
-                    tenant = load(key)
-                    if tenant is not None:
-                        self._remember_tenant(tenant)
-                    self._store(table, key, tenant.guid if tenant is not None else None)
-                    return tenant
-        return self.get(guid) if guid is not None else None
-
     # --- TenantConfigProvider ---------------------------------------------------------------------------------
 
     def peek(self, guid: str):
@@ -142,11 +125,6 @@ class TenantRegistry:
             tenant = self._source.get(guid)
             self._store(self._by_guid, guid, tenant)
             return tenant
-
-    def get_by_reseller_id(self, reseller_id: str) -> Optional[TenantConfig]:
-        if not reseller_id:
-            return None
-        return self._lookup(self._by_reseller, "reseller", reseller_id, self._source.get_by_reseller_id)
 
     def list_live(self) -> list[TenantConfig]:
         with self._mutex:
@@ -172,12 +150,9 @@ class TenantRegistry:
     # --- invalidation ---------------------------------------------------------------------------------------
 
     def invalidate(self, guid: str) -> None:
-        """Forget one tenant (EM says its settings changed): cached config, lookups pointing to it, built objects."""
+        """Forget one tenant (EM says its settings changed): cached config, the live list, built objects."""
         with self._mutex:
             self._by_guid.pop(guid, None)
-            for table in (self._by_reseller,):
-                for key in [k for k, e in table.items() if e.value == guid or e.value is None]:
-                    del table[key]
             self._live = None
         reset_tenant_resources(guid)
 
@@ -185,7 +160,6 @@ class TenantRegistry:
         """Forget every tenant and every built object."""
         with self._mutex:
             self._by_guid.clear()
-            self._by_reseller.clear()
             self._live = None
         reset_tenant_resources(None)
 

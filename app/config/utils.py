@@ -14,7 +14,7 @@ from app.config.helper import EnvDefault, get_config, get_env_or_tenant_setting,
 from app.exceptions import CustomException
 from app.models.user import UserOrderModel
 from app.schemas.bundle import PaymentDetailsDTO
-from app.tenancy import is_env_mode, tenant_payment_metadata
+from app.tenancy import is_env_mode
 
 # Defaults that used to be os.getenv(...) in the signatures below (read at import): see EnvDefault.
 _DEFAULT_CURRENCY_ARG = EnvDefault("DEFAULT_CURRENCY")
@@ -38,18 +38,6 @@ def stripe_request_options() -> dict:
     if is_env_mode():
         return {}
     return {"api_key": get_secret("STRIPE_SECRET_KEY")}
-
-
-def with_tenant_metadata(metadata: dict) -> dict:
-    """Metadata of a PaymentIntent / Checkout Session.
-
-    Single-tenant mode: `metadata` itself, so Stripe receives exactly what it received before.
-    Multi-tenant mode: a copy with the tenant GUID (tenant_payment_metadata), read back by the webhook to
-    find the tenant and its signing secret.
-    """
-    if is_env_mode():
-        return metadata
-    return {**(metadata or {}), **tenant_payment_metadata()}
 
 
 def is_stripe_automatic_tax_enabled() -> bool:
@@ -97,7 +85,7 @@ def create_payment_intent(user_bundle_order: UserOrderModel, user_email: str,
             currency=currency,
             payment_method_types=["card"],
             description=f"Bundle order ({user_bundle_order.order_type}) for bundle {user_bundle_order.bundle_id}",
-            metadata=with_tenant_metadata(metadata),
+            metadata=metadata,
             customer=customer.id,
             **stripe_request_options()
         )
@@ -164,7 +152,7 @@ def create_wallet_top_up_intent(user_email: str, amount: float, currency: str, m
             currency=currency,
             payment_method_types=["card"],
             description=f"Top-up for user {user_email} for amount {amount / 100:.2f} {currency}",
-            metadata=with_tenant_metadata(metadata),
+            metadata=metadata,
             customer=customer.id,
             **stripe_request_options()
         )
@@ -268,9 +256,6 @@ def create_hosted_checkout_session(user_email: str, amount: int, currency: str, 
     the Session Stripe already created rather than opening a second payment page.
     """
     try:
-        # Multi-tenant mode: the tenant GUID goes on the Session and on its PaymentIntent (the webhook reads it
-        # from the PaymentIntent). Single-tenant mode: `metadata` unchanged.
-        session_metadata = with_tenant_metadata(metadata)
         session = stripe.checkout.Session.create(
             mode="payment",
             customer_email=user_email,
@@ -283,10 +268,10 @@ def create_hosted_checkout_session(user_email: str, amount: int, currency: str, 
                 "quantity": 1,
             }],
             payment_intent_data={
-                "metadata": session_metadata,
+                "metadata": metadata,
                 "description": description or product_name,
             },
-            metadata=session_metadata,
+            metadata=metadata,
             success_url=success_url,
             cancel_url=cancel_url,
             expires_at=int(expires_at),

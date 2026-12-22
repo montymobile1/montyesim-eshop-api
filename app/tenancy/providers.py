@@ -31,8 +31,6 @@ class TenantConfigProvider(Protocol):
 
     def get(self, guid: str) -> Optional[TenantConfig]: ...
 
-    def get_by_reseller_id(self, reseller_id: str) -> Optional[TenantConfig]: ...
-
     def list_live(self) -> list[TenantConfig]: ...
 
     def default_tenant(self) -> Optional[TenantConfig]:
@@ -51,10 +49,6 @@ class EnvTenantProvider:
 
     def get(self, guid: str) -> Optional[TenantConfig]:
         return self._tenant if guid and guid == self._tenant.guid else None
-
-    def get_by_reseller_id(self, reseller_id: str) -> Optional[TenantConfig]:
-        own = self._tenant.reseller_id
-        return self._tenant if reseller_id and own and reseller_id == own else None
 
     def list_live(self) -> list[TenantConfig]:
         return [self._tenant]
@@ -151,7 +145,6 @@ class FileTenantProvider:
         self._lock = threading.Lock()
         self._mtime: Optional[int] = None
         self._by_guid: dict[str, TenantConfig] = {}
-        self._by_reseller: dict[str, TenantConfig] = {}
         self._load(initial=True)
 
     @property
@@ -176,12 +169,7 @@ class FileTenantProvider:
             logger.error(f"{exc}; keeping the last loaded tenants")
             self._mtime = mtime
             return
-        by_reseller: dict[str, TenantConfig] = {}
-        for tenant in tenants:
-            if tenant.reseller_id:
-                by_reseller.setdefault(tenant.reseller_id, tenant)
         self._by_guid = {t.guid: t for t in tenants}
-        self._by_reseller = by_reseller
         self._mtime = mtime
 
     def _refresh(self) -> None:
@@ -193,12 +181,6 @@ class FileTenantProvider:
             return None
         self._refresh()
         return self._by_guid.get(guid.strip())
-
-    def get_by_reseller_id(self, reseller_id: str) -> Optional[TenantConfig]:
-        if not reseller_id:
-            return None
-        self._refresh()
-        return self._by_reseller.get(reseller_id)
 
     def list_live(self) -> list[TenantConfig]:
         self._refresh()

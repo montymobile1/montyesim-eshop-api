@@ -1,8 +1,9 @@
 """SaaS wave 2: LinkAja per tenant (config, service, notify, provisioning thread, reconciliation, status on read).
 
 Multi-tenant mode: the LinkAja values are the current tenant's (same names; secret-like names from its secrets),
-the notify finds its tenant from `tenant_guid` in the urlParams URL (or a unique merchantId) and is verified with
-that tenant's key, the reconciliation job loops over the live tenants.
+the notify runs for the tenant named by its URL (/t/{tenant_guid}/..., set by the middleware; the tenant's
+LINKAJA_NOTIFY_URL carries it) and is verified with that tenant's key, the reconciliation job loops over the live
+tenants. Nothing is added to the URL and the body's merchantId never selects a tenant.
 Env mode (TENANT_PROVIDER=env, the default): exactly the values and requests of before.
 No network: nothing here calls LinkAja.
 """
@@ -12,17 +13,15 @@ import json
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from app.services import link_aja_status_on_read as on_read
-from app.services.integration.link_aja import (TENANT_GUID_PARAM, LinkAjaConfig, LinkAjaPaymentRequest,
-                                               LinkAjaService, is_link_aja_enabled, reset_token_caches,
-                                               tenant_guid_from_query, with_tenant_guid)
-from app.services.link_aja_callback_service import LinkAjaCallbackService, notify_tenant
+from app.services.integration.link_aja import (LinkAjaConfig, LinkAjaPaymentRequest, LinkAjaService,
+                                               is_link_aja_enabled, reset_token_caches)
+from app.services.link_aja_callback_service import LinkAjaCallbackService
 from app.services.link_aja_reconciliation_service import MultiTenantLinkAjaReconciliation
-from app.tenancy import (TENANT_METADATA_KEY, NoTenantError, TenantConfig, TenantStatus, current_tenant,
+from app.tenancy import (NoTenantError, TenantConfig, TenantStatus, current_tenant,
                          reset_tenant_resources, set_tenant_provider, tenant_scope)
 
 
@@ -53,9 +52,6 @@ class Provider:
         return self.tenants.get(guid)
 
 
-    def get_by_reseller_id(self, reseller_id):
-        return None
-
     def list_live(self):
         return [t for t in self.tenants.values() if t.is_live]
 
@@ -82,10 +78,6 @@ def multi_tenant():
 
 
 # --- config ---------------------------------------------------------------------------------------------------
-
-def test_tenant_guid_param_matches_payment_metadata_key():
-    assert TENANT_GUID_PARAM == TENANT_METADATA_KEY
-
 
 def test_env_mode_config_reads_the_environment(monkeypatch):
     monkeypatch.setenv("LINKAJA_ENABLED", "true")
@@ -170,45 +162,32 @@ def test_env_mode_urlparams_url_unchanged(monkeypatch):
                                            "?order_id=5f0c3c3e-1111-4222-8333-944455556666")
 
 
-def test_multi_tenant_urlparams_url_carries_the_tenant(multi_tenant):
-    with tenant_scope(TENANT_B):
+def test_multi_tenant_urlparams_url_is_the_tenants_notify_url(multi_tenant):
+    tenant = _linkaja_tenant("tenant-u", "merchant-b",
+                             LINKAJA_NOTIFY_URL="https://api.test/t/tenant-u/api/v1/callback/linkaja")
+    with tenant_scope(tenant):
         body = LinkAjaService()._build_create_payment_body(_payment_request())
-    url = body["urlParams"][0]["url"]
-    query = parse_qs(urlsplit(url).query)
-    assert query == {"order_id": ["5f0c3c3e-1111-4222-8333-944455556666"], "tenant_guid": ["tenant-b"]}
+    assert body["urlParams"][0]["url"] == ("https://api.test/t/tenant-u/api/v1/callback/linkaja"
+                                           "?order_id=5f0c3c3e-1111-4222-8333-944455556666")  # nothing added
     assert body["merchantId"] == "merchant-b"
-    assert tenant_guid_from_query(urlsplit(url).query) == "tenant-b"
 
 
-def test_with_tenant_guid_replaces_an_existing_value():
-    assert with_tenant_guid("https://x/cb?tenant_guid=old&a=1", "new") == "https://x/cb?a=1&tenant_guid=new"
-    assert with_tenant_guid("", "new") == ""
-    assert tenant_guid_from_query("order_id=1") is None
+def test_multi_tenant_notify_url_without_the_tenant_prefix_is_logged(multi_tenant):
+    from loguru import logger
+    messages = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="ERROR")
+    try:
+        with tenant_scope(TENANT_B):  # its LINKAJA_NOTIFY_URL has no /t/tenant-b/
+            LinkAjaService()._build_create_payment_body(_payment_request())
+    finally:
+        logger.remove(sink)
+    assert any("/t/tenant-b/" in m for m in messages)
 
 
 # --- notify ---------------------------------------------------------------------------------------------------
 
 def _body(merchant="merchant-a"):
     return json.dumps({"originalPartnerReferenceNo": "o1", "merchantId": merchant}).encode()
-
-
-def test_notify_tenant_from_query(multi_tenant):
-    assert notify_tenant("order_id=o1&tenant_guid=tenant-b", _body("merchant-a")) is TENANT_B
-    assert notify_tenant("order_id=o1&tenant_guid=nobody", _body("merchant-a")) is None
-
-
-def test_notify_tenant_from_unique_merchant_id(multi_tenant):
-    assert notify_tenant("", _body("merchant-a")) is TENANT_A
-    assert notify_tenant("", _body("unknown")) is None
-    assert notify_tenant("", b"not json") is None
-    set_tenant_provider(Provider(TENANT_A, TENANT_B, TENANT_SAME_MERCHANT))
-    assert notify_tenant("", _body("merchant-b")) is None  # ambiguous: refused
-
-
-def test_notify_tenant_by_guid_whatever_its_status(multi_tenant):
-    suspended = TenantConfig(guid="tenant-s", status=TenantStatus.SUSPENDED)
-    set_tenant_provider(Provider(suspended))
-    assert notify_tenant("tenant_guid=tenant-s", b"{}") is suspended  # a paid order is still completed
 
 
 class FakeNotifyRequest:
@@ -236,14 +215,16 @@ def test_notify_is_handled_inside_the_tenant_scope(multi_tenant):
         return "handled"
 
     service._LinkAjaCallbackService__handle_callback = handle
-    result = asyncio.run(service.handle_callback(FakeNotifyRequest("order_id=o1&tenant_guid=tenant-a", b"{}")))
-    assert result == "handled" and seen == ["tenant-a"]
+    with tenant_scope(TENANT_A):  # set by the middleware from /t/tenant-a/...
+        result = asyncio.run(service.handle_callback(FakeNotifyRequest("order_id=o1", _body("merchant-b"))))
+    assert result == "handled" and seen == ["tenant-a"]  # the body's merchantId does not pick the tenant
 
 
 def test_notify_without_tenant_is_rejected_unverified(multi_tenant):
     service = _callback_service()
     service._LinkAjaCallbackService__handle_callback = MagicMock()
-    response = asyncio.run(service.handle_callback(FakeNotifyRequest("order_id=o1", _body("unknown"))))
+    response = asyncio.run(service.handle_callback(FakeNotifyRequest("order_id=o1&tenant_guid=tenant-a",
+                                                                     _body("merchant-a"))))
     assert response.status_code == 401
     assert json.loads(response.body)["responseCode"] == "4015600"
     service._LinkAjaCallbackService__handle_callback.assert_not_called()
@@ -380,5 +361,6 @@ def test_shared_callback_service_handles_the_notify_on_the_tenant_instance(multi
 
     monkeypatch.setattr(fake_callback_dependencies, "tenant_callback_service", per_tenant)
     shared = LinkAjaCallbackService()
-    result = asyncio.run(shared.handle_callback(FakeNotifyRequest("order_id=o1&tenant_guid=tenant-b", b"{}")))
+    with tenant_scope(TENANT_B):
+        result = asyncio.run(shared.handle_callback(FakeNotifyRequest("order_id=o1", b"{}")))
     assert result == "handled" and seen == ["tenant-b"]

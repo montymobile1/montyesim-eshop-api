@@ -32,8 +32,7 @@ from app.services.promotion_service import PromotionService
 from app.services.sync_service import SyncService
 from app.services.task_executor import TaskExecutor
 from app.services.user_wallet_service import UserWalletService
-from app.tenancy import (TenantNotFoundError, is_env_mode, resolve_tenant_for_callback, tenant_guid_from_metadata,
-                         tenant_resource, tenant_scope)
+from app.tenancy import current_tenant, is_env_mode, tenant_resource, tenant_scope
 
 
 @dataclass
@@ -148,55 +147,31 @@ class CallbackService:
     def __handle_tenant_payment_webhook(self, payload: bytes, sig_header: Optional[str]):
         """Multi-tenant mode: each tenant has its own Stripe account and webhook signing secret.
 
-        1. Read the tenant GUID from the event object's metadata (put there by with_tenant_metadata when the
-           PaymentIntent / Checkout Session was created). Nothing else of the unverified payload is used.
-        2. Resolve the tenant, then verify the signature with THAT tenant's STRIPE_WEBHOOK_SECRET. A payload
-           naming another tenant than the account that signed it fails here.
-        3. Handle the verified event inside tenant_scope (database, Stripe key, refunds of that tenant).
-        An event type that is not handled and names no tenant is acknowledged without being processed.
+        The tenant comes from the webhook URL registered at that client's Stripe account
+        (/t/{tenant_guid}/api/v1/callback/payment-webhook): the middleware already runs this request inside it,
+        and refuses the call when the URL names no tenant. The event is verified with THAT tenant's
+        STRIPE_WEBHOOK_SECRET (a payload sent to another tenant's URL fails here), then handled inside
+        tenant_scope (database, Stripe key, refunds of that tenant).
         """
+        tenant = current_tenant()
         try:
-            unverified = json.loads(payload)
+            event = stripe.Webhook.construct_event(payload, sig_header, get_secret("STRIPE_WEBHOOK_SECRET"),
+                                                   **stripe_request_options())
+        except MissingSecretError as e:
+            logger.error(f"Stripe webhook for tenant {tenant.guid} cannot be verified: {e}")
+            raise HTTPException(status_code=500, detail="Webhook not configured")
         except ValueError:
             logger.error("Invalid Stripe webhook payload.")
             raise HTTPException(status_code=400, detail="Invalid payload")
-        data = unverified.get("data") if isinstance(unverified, dict) else None
-        event_object = data.get("object") if isinstance(data, dict) else None
-        metadata = event_object.get("metadata") if isinstance(event_object, dict) else None
-        tenant_guid = tenant_guid_from_metadata(metadata if isinstance(metadata, dict) else None)
-        if not tenant_guid:
-            event_type = unverified.get("type") if isinstance(unverified, dict) else None
-            if event_type not in [PaymentIntentEvents.SUCCEEDED, PaymentIntentEvents.FAILED]:
-                logger.info(f"Ignoring payment webhook {event_type}: no tenant in its metadata")
-                return ResponseHelper.success_response()
-            logger.error(f"Stripe webhook {event_type} has no tenant_guid in its metadata")
-            raise HTTPException(status_code=400, detail="Unknown tenant")
-        try:
-            tenant = resolve_tenant_for_callback(tenant_guid=tenant_guid)
-        except TenantNotFoundError:
-            logger.error(f"Stripe webhook for unknown tenant {tenant_guid}")
-            raise HTTPException(status_code=400, detail="Unknown tenant")
+        except stripe.error.SignatureVerificationError:
+            logger.error(f"Stripe webhook signature verification failed (tenant {tenant.guid}).")
+            raise HTTPException(status_code=400, detail="Invalid signature")
 
-        with tenant_scope(tenant):
-            try:
-                event = stripe.Webhook.construct_event(payload, sig_header, get_secret("STRIPE_WEBHOOK_SECRET"),
-                                                       **stripe_request_options())
-            except MissingSecretError as e:
-                logger.error(f"Stripe webhook for tenant {tenant.guid} cannot be verified: {e}")
-                raise HTTPException(status_code=500, detail="Webhook not configured")
-            except ValueError:
-                logger.error("Invalid Stripe webhook payload.")
-                raise HTTPException(status_code=400, detail="Invalid payload")
-            except stripe.error.SignatureVerificationError:
-                logger.error(f"Stripe webhook signature verification failed (tenant {tenant.guid}).")
-                raise HTTPException(status_code=400, detail="Invalid signature")
+        def task():
+            with tenant_scope(tenant):
+                return self.__handle_payment_webhook_data(event=event)
 
-            def task():
-                with tenant_scope(tenant):
-                    return self.__handle_payment_webhook_data(event=event)
-
-            self.__task_executor.add_task(task)
-
+        self.__task_executor.add_task(task)
         return ResponseHelper.success_response()
 
     async def handle_payment_webhook_fake(self, request: Request):

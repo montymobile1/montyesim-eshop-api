@@ -52,14 +52,6 @@ def test_reads_tenants(tmp_path):
 
 
 
-def test_get_by_reseller_id(tmp_path):
-    provider = FileTenantProvider(write(tmp_path, TENANTS))
-    assert provider.get_by_reseller_id("res-a").guid == "g-a"
-    assert provider.get_by_reseller_id("res-b").guid == "g-b"
-    assert provider.get_by_reseller_id("res-x") is None
-    assert provider.get_by_reseller_id("") is None
-
-
 def test_missing_file_names_the_file(tmp_path):
     missing = tmp_path / "absent.json"
     with pytest.raises(TenantConfigFileError, match="absent.json"):

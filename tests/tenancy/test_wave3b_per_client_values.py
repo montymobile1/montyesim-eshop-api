@@ -13,7 +13,6 @@ import base64
 from types import SimpleNamespace
 
 import pytest
-from starlette.requests import Request
 
 from app.config import helper
 from app.config.helper import EnvDefault, import_time_env, tenant_setting_if_missing
@@ -50,9 +49,6 @@ class MultiProvider:
         return self.tenants.get(guid)
 
     def get_by_host(self, host):
-        return None
-
-    def get_by_reseller_id(self, reseller_id):
         return None
 
     def list_live(self):
@@ -351,11 +347,6 @@ def test_admin_mailer_brand_fallback_per_tenant(multi, monkeypatch):
 ORDER_ID = "3f2c8f0e-8a8e-4c55-9d42-6f1f0f7c1a11"
 
 
-def _request(query: str = "") -> Request:
-    return Request({"type": "http", "method": "GET", "path": "/api/v1/callback/linkaja",
-                    "query_string": query.encode(), "headers": []})
-
-
 @pytest.fixture
 def linkaja_return(monkeypatch):
     """The return route with LinkAja's collaborators replaced: records the tenant each step ran for."""
@@ -388,31 +379,22 @@ def linkaja_return(monkeypatch):
     return SimpleNamespace(route=callback.link_aja_return, seen=seen)
 
 
-def test_linkaja_return_runs_for_the_tenant_in_the_query(multi, linkaja_return):
-    response = asyncio.run(linkaja_return.route(_request(f"order_id={ORDER_ID}&tenant_guid=tenant-b"), ORDER_ID))
+def test_linkaja_return_runs_for_the_tenant_in_scope(multi, linkaja_return):
+    with tenant_scope(TENANT_B):  # set by the middleware from /t/tenant-b/api/v1/callback/linkaja
+        response = asyncio.run(linkaja_return.route(ORDER_ID))
     assert response.status_code == 302
     assert response.headers["location"] == f"https://tenant-b.example/return?order_id={ORDER_ID}"
     assert linkaja_return.seen == [("settle", "tenant-b"), ("config", "tenant-b")]
 
 
-def test_linkaja_return_prefers_the_tenant_already_in_scope(multi, linkaja_return):
-    with tenant_scope(TENANT_A):  # e.g. set by the middleware from a /t/{guid}/ prefix
-        response = asyncio.run(linkaja_return.route(_request("tenant_guid=tenant-b"), ORDER_ID))
-    assert response.headers["location"].startswith("https://tenant-a.example/")
-    assert linkaja_return.seen == [("settle", "tenant-a"), ("config", "tenant-a")]
-
-
-@pytest.mark.parametrize("query", ["", "tenant_guid=", "tenant_guid=unknown", "tenant_guid=tenant-draft"])
-def test_linkaja_return_without_a_known_tenant_is_404(multi, linkaja_return, query):
-    response = asyncio.run(linkaja_return.route(_request(query), ORDER_ID))
-    assert response.status_code == 404
-    assert linkaja_return.seen == []
-
-
-def test_env_mode_linkaja_return_ignores_the_tenant_parameter(linkaja_return, monkeypatch):
+def test_linkaja_return_route_is_the_original_one():
+    # Lead decision: the tenant comes only from the URL prefix; no tenant_guid query parameter is read.
+    import inspect
     from app.api.v1 import callback
-    monkeypatch.setattr(callback, "resolve_tenant_for_callback",
-                        lambda **kwargs: pytest.fail("env mode must not resolve a tenant"))
-    response = asyncio.run(linkaja_return.route(_request("tenant_guid=anything"), ORDER_ID))
+    assert list(inspect.signature(callback.link_aja_return).parameters) == ["order_id"]
+
+
+def test_env_mode_linkaja_return_as_before(linkaja_return):
+    response = asyncio.run(linkaja_return.route(ORDER_ID))
     assert response.status_code == 302
     assert [step for step, _ in linkaja_return.seen] == ["settle", "config"]

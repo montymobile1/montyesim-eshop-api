@@ -53,7 +53,6 @@ exactly `{"responseCode":"2005600","responseMessage":"Successful",
 """
 
 import asyncio
-import json
 import threading
 from datetime import datetime
 from decimal import Decimal
@@ -89,12 +88,10 @@ from app.services.integration.link_aja import (
     is_provisioning_status,
     read_order_data,
     read_top_up_iccid,
-    tenant_guid_from_query,
     with_approval_code,
 )
 from app.services.task_executor import TaskExecutor
-from app.tenancy import (TenantConfig, TenantNotFoundError, bind_current_tenant, get_tenant_provider, is_env_mode,
-                         resolve_tenant_for_callback, tenant_resource, tenant_scope)
+from app.tenancy import bind_current_tenant, current_tenant_or_none, is_env_mode, tenant_resource
 
 
 def notify_success_body(approval_code: str) -> dict:
@@ -114,43 +111,6 @@ def notify_error_response(exc: Exception) -> JSONResponse:
     else:
         status, code, message = 500, "5005600", "General Error"
     return JSONResponse(status_code=status, content={"responseCode": code, "responseMessage": message})
-
-
-def notify_tenant(query_string: str, raw_body: bytes) -> Optional[TenantConfig]:
-    """Multi-tenant mode: the tenant an inbound notify belongs to, or None.
-
-    Nothing found here is trusted: it only selects which tenant's LinkAja public
-    key must then verify the signature (a notify pointing at another tenant
-    fails verification).
-
-    1. `tenant_guid` in the query string: added to urlParams[0].url at payment
-       creation (with_tenant_guid). LinkAja calls that URL as given.
-    2. Otherwise `merchantId` of the body (mandatory in the notify, spec 4.3):
-       the single live tenant whose LINKAJA_MERCHANT_ID matches. Covers a notify
-       sent to the fixed /bi/applink/v1.0/debit/notify path without our query.
-    """
-    tenant_guid = tenant_guid_from_query(query_string)
-    if tenant_guid:
-        try:
-            return resolve_tenant_for_callback(tenant_guid=tenant_guid)
-        except TenantNotFoundError:
-            logger.warning(f"[LinkAja] notify for unknown tenant {tenant_guid}")
-            return None
-    try:
-        payload = json.loads(raw_body or b"{}")
-    except ValueError:
-        return None
-    merchant_id = payload.get("merchantId") if isinstance(payload, dict) else None
-    if not isinstance(merchant_id, str) or not merchant_id.strip():
-        logger.warning("[LinkAja] notify without tenant_guid or merchantId")
-        return None
-    merchant_id = merchant_id.strip()
-    matches = [t for t in get_tenant_provider().list_live()
-               if (t.setting("LINKAJA_MERCHANT_ID") or "").strip() == merchant_id]
-    if len(matches) != 1:
-        logger.warning(f"[LinkAja] notify for merchantId {merchant_id}: {len(matches)} matching tenant(s)")
-        return None
-    return matches[0]
 
 
 def tenant_callback_service() -> "LinkAjaCallbackService":
@@ -194,20 +154,18 @@ class LinkAjaCallbackService:
         Verification comes first and is not optional - see the module docstring.
         Every outcome is rendered in LinkAja's response format.
 
-        Multi-tenant mode: the tenant is found first (notify_tenant), and the
-        notify is verified and handled inside tenant_scope, so it is checked
-        with that tenant's LinkAja public key and touches only its orders.
+        Multi-tenant mode: the request already runs inside the tenant named by
+        its URL (/t/{tenant_guid}/..., set by the middleware), so the notify is
+        verified with that tenant's LinkAja public key and touches only its
+        orders. No tenant (cannot happen behind the middleware) -> rejected.
         """
         if is_env_mode():
             return await self.__handle_callback(request)
-        raw_body = await request.body()  # cached by Starlette: read again below
-        tenant = await run_in_threadpool(notify_tenant, request.url.query or "", raw_body)
-        if tenant is None:
+        if current_tenant_or_none() is None:
             return notify_error_response(LinkAjaCallbackVerificationException(
-                details="LinkAja notify names no known tenant"))
-        with tenant_scope(tenant):
-            target = await run_in_threadpool(tenant_callback_service) if self.__shared else self
-            return await target.__handle_callback(request)
+                details="LinkAja notify names no tenant"))
+        target = await run_in_threadpool(tenant_callback_service) if self.__shared else self
+        return await target.__handle_callback(request)
 
     async def __handle_callback(self, request: Request) -> JSONResponse:
         raw_body = await request.body()

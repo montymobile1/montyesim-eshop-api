@@ -30,10 +30,6 @@ class CountingSource:
         self._count("get")
         return self.tenants.get(guid)
 
-    def get_by_reseller_id(self, reseller_id):
-        self._count("reseller")
-        return next((t for t in self.tenants.values() if t.reseller_id == reseller_id), None)
-
     def list_live(self):
         self._count("live")
         return [t for t in self.tenants.values() if t.is_live]
@@ -119,13 +115,9 @@ def test_concurrent_first_loads_reach_the_source_once(clock):
     assert source.calls["get"] == 1
 
 
-def test_reseller_lookups_are_cached(clock):
-    source, registry = make(clock, A, B)
-    assert registry.get_by_reseller_id("res-b") is B
-    assert registry.get_by_reseller_id("res-b") is B
-    assert source.calls["reseller"] == 1
-    # the tenant itself came from the lookup, so a GUID read needs no source call
-    assert registry.get("g-b") is B and source.calls["get"] == 0
+def test_no_reseller_lookup(clock):
+    _, registry = make(clock, A)
+    assert not hasattr(registry, "get_by_reseller_id")  # callbacks name their tenant in the URL only
 
 
 def test_list_live_is_cached(clock):
@@ -138,13 +130,11 @@ def test_list_live_is_cached(clock):
     assert source.calls["live"] == 2
 
 
-def test_invalidate_drops_the_tenant_its_lookups_and_its_objects(clock):
+def test_invalidate_drops_the_tenant_and_its_objects(clock):
     source, registry = make(clock, A, B)
     set_tenant_provider(registry)
     registry.get("g-a")
     registry.get("g-b")
-    registry.get_by_reseller_id("res-a")
-    registry.get_by_reseller_id("res-new")  # not found, cached
     built = []
     with tenant_scope(A):
         tenant_resource("client", lambda t: built.append(t.guid) or object())
@@ -156,9 +146,6 @@ def test_invalidate_drops_the_tenant_its_lookups_and_its_objects(clock):
     registry.get("g-a")
     registry.get("g-b")
     assert source.calls["get"] == 3  # g-a, g-b initially, g-a again
-    registry.get_by_reseller_id("res-a")
-    registry.get_by_reseller_id("res-new")  # not-found lookups are dropped too (a new tenant may now exist)
-    assert source.calls["reseller"] == 4
 
 
 def test_invalidate_all(clock):

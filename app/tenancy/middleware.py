@@ -13,8 +13,9 @@ Multi-tenant mode, two ways to name the tenant:
 Rules: Live -> the request runs for that tenant; Suspended -> 403 tenant_suspended, except callback paths
 (a payment already taken must still be completed); Draft / Archived / unknown -> 404 tenant_not_found;
 nothing names a tenant -> 400 tenant_required.
-Without a prefix and without a header, callbacks (old URLs: their handlers fall back to payment metadata or the
-MM Hub reseller ID), the health check and the API docs still pass.
+Callbacks get their tenant ONLY from the URL (lead decision): a callback without the /t/{tenant_guid}/ prefix
+(and without the header) is refused with 400 tenant_required; there is no lookup by payment metadata or MM Hub
+reseller ID. Only the health check and the API docs pass without a tenant.
 
 It is a plain ASGI middleware (not BaseHTTPMiddleware), so the context variable set here is seen by the
 route handler, including sync (def) handlers that FastAPI runs in its thread pool (anyio copies the context).
@@ -41,7 +42,7 @@ DEFAULT_TENANT_HEADER = "X-Tenant-Id"
 #: Callback URLs carry the tenant as the first path segments: /t/{tenant_guid}/<normal path>.
 TENANT_PATH_PREFIX = "/t/"
 
-#: Exact paths that pass without a tenant (health check, API docs, LinkAja's root-level notify).
+#: Exact paths that pass without a tenant (health check, API docs).
 EXEMPT_PATHS = frozenset({
     "/api/v1",
     "/api/v1/",                              # health check (app/api/v1/health_check.py)
@@ -49,16 +50,10 @@ EXEMPT_PATHS = frozenset({
     "/docs/oauth2-redirect",
     "/openapi.json",
     "/redoc",
-    "/bi/applink/v1.0/debit/notify",          # LinkAja notify (app/api/v1/callback.py, link_aja_notify_router)
 })
 
-#: Path prefixes that pass without a tenant: callbacks without the /t/{guid}/ prefix resolve it themselves.
-EXEMPT_PREFIXES = (
-    "/api/v1/callback/",                     # Stripe, LinkAja, MM Hub (app/api/v1/callback.py)
-)
-
 #: Paths called by outside systems (payment gateways, MM Hub): served for a suspended tenant too.
-CALLBACK_PATHS = frozenset({"/bi/applink/v1.0/debit/notify"})
+CALLBACK_PATHS = frozenset({"/bi/applink/v1.0/debit/notify"})   # LinkAja notify at the spec's root path
 CALLBACK_PREFIXES = ("/api/v1/callback/",)
 
 TENANT_REQUIRED = "tenant_required"
@@ -72,7 +67,7 @@ def tenant_header_name() -> str:
 
 
 def is_exempt_path(path: str) -> bool:
-    return path in EXEMPT_PATHS or path.startswith(EXEMPT_PREFIXES)
+    return path in EXEMPT_PATHS
 
 
 def is_callback_path(path: str) -> bool:

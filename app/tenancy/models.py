@@ -23,7 +23,7 @@ class TenantStatus(StrEnum):
 
 
 class TenantNotFoundError(LookupError):
-    """No tenant matches the given GUID, host or reseller ID. The message never holds a secret."""
+    """No tenant matches the given GUID. The message never holds a secret."""
 
 
 class NoTenantError(RuntimeError):

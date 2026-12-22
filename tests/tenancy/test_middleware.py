@@ -25,9 +25,6 @@ class Source:
     def get(self, guid):
         return self.tenants.get(guid)
 
-    def get_by_reseller_id(self, reseller_id):
-        return None
-
     def list_live(self):
         return [t for t in self.tenants.values() if t.is_live]
 
@@ -155,9 +152,11 @@ def test_header_name_is_configurable_and_case_insensitive(multi, client, monkeyp
     assert client.get("/api/v1/async", headers={"X-Tenant-Id": "g-live"}).status_code == 400
 
 
-def test_callbacks_pass_without_a_header(multi, client):
-    body = client.post("/api/v1/callback/payment-webhook").json()
-    assert body == {"guid": None, "error": "NoTenantError"}
+@pytest.mark.parametrize("path", ["/api/v1/callback/payment-webhook", "/bi/applink/v1.0/debit/notify"])
+def test_callbacks_without_the_tenant_prefix_are_refused(multi, client, path):
+    # Lead decision: a callback names its tenant only in its URL (/t/{tenant_guid}/...).
+    response = client.post(path)
+    assert response.status_code == 400 and response.json()["message"] == "tenant_required"
 
 
 @pytest.mark.parametrize("path, exempt", [
@@ -166,11 +165,11 @@ def test_callbacks_pass_without_a_header(multi, client):
     ("/docs", True),
     ("/openapi.json", True),
     ("/redoc", True),
-    ("/api/v1/callback/payment-webhook", True),
-    ("/api/v1/callback/linkaja", True),
-    ("/api/v1/callback/plan_status_callback", True),
-    ("/api/v1/callback/bundle/sync-all", True),
-    ("/bi/applink/v1.0/debit/notify", True),
+    ("/api/v1/callback/payment-webhook", False),
+    ("/api/v1/callback/linkaja", False),
+    ("/api/v1/callback/plan_status_callback", False),
+    ("/api/v1/callback/bundle/sync-all", False),
+    ("/bi/applink/v1.0/debit/notify", False),
     ("/api/v1/auth/login", False),
     ("/api/v1/bundles", False),
     ("/api/v1/callbackx", False),

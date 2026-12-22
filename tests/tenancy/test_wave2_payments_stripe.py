@@ -1,8 +1,9 @@
 """SaaS wave 2: Stripe per tenant (app/config/utils.py, callback_service.py, order_refund_service.py, user_service.py).
 
 Multi-tenant mode: every Stripe call carries the current tenant's secret key (api_key=...), the global key is
-not set, PaymentIntents / Checkout Sessions carry the tenant GUID in their metadata, and the webhook finds the
-tenant from that metadata, then verifies the signature with that tenant's signing secret.
+not set, and the webhook runs for the tenant named by its URL (/t/{tenant_guid}/..., set by the middleware) and
+verifies the signature with that tenant's signing secret. No tenant GUID is put in the payment metadata (lead
+decision: the callback URL is the only source).
 Env mode (TENANT_PROVIDER=env, the default): exactly the requests sent before (no api_key, same metadata).
 No network: every Stripe call is mocked.
 """
@@ -25,8 +26,8 @@ from fastapi import HTTPException
 from app.config import utils as stripe_utils
 from app.config.helper import MissingSecretError
 from app.services.callback_service import CallbackService
-from app.tenancy import (TENANT_METADATA_KEY, TenantConfig, current_tenant, reset_tenant_resources,
-                         set_tenant_provider, tenant_scope)
+from app.tenancy import (NoTenantError, TenantConfig, current_tenant, reset_tenant_resources, set_tenant_provider,
+                         tenant_scope)
 
 TENANT_A = TenantConfig(guid="tenant-a", settings={"STRIPE_PUBLIC_KEY": "pk_a", "STRIPE_AUTOMATIC_TAX": "false"},
                         secrets={"STRIPE_SECRET_KEY": "sk_a", "STRIPE_WEBHOOK_SECRET": "whsec_a"})
@@ -45,10 +46,6 @@ class TwoTenantProvider:
 
     def get(self, guid):
         return self.tenants.get(guid)
-
-
-    def get_by_reseller_id(self, reseller_id):
-        return None
 
     def list_live(self):
         return [t for t in self.tenants.values() if t.is_live]
@@ -93,17 +90,14 @@ def fake_stripe():
 
 # --- request options / metadata helpers -------------------------------------------------------------------
 
-def test_env_mode_request_options_are_empty_and_metadata_unchanged():
-    metadata = {"order_id": "1"}
+def test_env_mode_request_options_are_empty():
     assert stripe_utils.stripe_request_options() == {}
-    assert stripe_utils.with_tenant_metadata(metadata) is metadata
+    assert not hasattr(stripe_utils, "with_tenant_metadata")
 
 
 def test_multi_tenant_request_options_use_the_current_tenant_key(multi_tenant):
     with tenant_scope(TENANT_A):
         assert stripe_utils.stripe_request_options() == {"api_key": "sk_a"}
-        assert stripe_utils.with_tenant_metadata({"order_id": "1"}) == {"order_id": "1",
-                                                                         TENANT_METADATA_KEY: "tenant-a"}
     with tenant_scope(TENANT_B):
         assert stripe_utils.stripe_request_options() == {"api_key": "sk_b"}
 
@@ -152,17 +146,16 @@ def test_env_mode_payment_intent_request_unchanged(fake_stripe, monkeypatch):
     kwargs = fake_stripe.create_pi.call_args.kwargs
     assert "api_key" not in kwargs
     assert kwargs["metadata"] is metadata
-    assert TENANT_METADATA_KEY not in kwargs["metadata"]
 
 
-def test_multi_tenant_payment_intent_uses_tenant_key_and_metadata(fake_stripe, multi_tenant):
+def test_multi_tenant_payment_intent_uses_tenant_key_and_same_metadata(fake_stripe, multi_tenant):
     with tenant_scope(TENANT_A):
         stripe_utils.create_payment_intent(_order(), "a@b.c", metadata={"order_id": "order-1"}, rate=1.0,
                                            currency="usd")
     fake_stripe.list.assert_called_once_with(email="a@b.c", api_key="sk_a")
     kwargs = fake_stripe.create_pi.call_args.kwargs
     assert kwargs["api_key"] == "sk_a"
-    assert kwargs["metadata"] == {"order_id": "order-1", TENANT_METADATA_KEY: "tenant-a"}
+    assert kwargs["metadata"] == {"order_id": "order-1"}  # no tenant in the metadata
 
 
 def test_multi_tenant_wallet_top_up_intent(fake_stripe, multi_tenant):
@@ -170,7 +163,7 @@ def test_multi_tenant_wallet_top_up_intent(fake_stripe, multi_tenant):
         stripe_utils.create_wallet_top_up_intent("a@b.c", 500, "usd", metadata={"user_wallet_id": "w"})
     kwargs = fake_stripe.create_pi.call_args.kwargs
     assert kwargs["api_key"] == "sk_b"
-    assert kwargs["metadata"] == {"user_wallet_id": "w", TENANT_METADATA_KEY: "tenant-b"}
+    assert kwargs["metadata"] == {"user_wallet_id": "w"}
 
 
 def test_multi_tenant_ephemeral_key(fake_stripe, multi_tenant):
@@ -194,14 +187,13 @@ def test_env_mode_checkout_session_unchanged(fake_stripe):
     assert kwargs["payment_intent_data"]["metadata"] == {"order_id": "o1"}
 
 
-def test_multi_tenant_checkout_session_carries_tenant(fake_stripe, multi_tenant):
+def test_multi_tenant_checkout_session_uses_tenant_key(fake_stripe, multi_tenant):
     with tenant_scope(TENANT_B):
         _checkout()
     kwargs = fake_stripe.session.call_args.kwargs
-    expected = {"order_id": "o1", TENANT_METADATA_KEY: "tenant-b"}
     assert kwargs["api_key"] == "sk_b"
-    assert kwargs["metadata"] == expected
-    assert kwargs["payment_intent_data"]["metadata"] == expected  # the webhook reads the PaymentIntent
+    assert kwargs["metadata"] == {"order_id": "o1"}
+    assert kwargs["payment_intent_data"]["metadata"] == {"order_id": "o1"}
 
 
 def test_concurrent_tenants_never_share_a_key(fake_stripe, multi_tenant):
@@ -218,7 +210,7 @@ def test_concurrent_tenants_never_share_a_key(fake_stripe, multi_tenant):
 
     def record(**kwargs):
         with lock:
-            seen.setdefault(kwargs["metadata"][TENANT_METADATA_KEY], set()).add(kwargs["api_key"])
+            seen.setdefault(current_tenant().guid, set()).add(kwargs["api_key"])
         return SimpleNamespace(id="pi")
 
     fake_stripe.create_pi.side_effect = record
@@ -298,52 +290,53 @@ def _call(service, payload, signature):
     return asyncio.run(service.handle_payment_webhook(FakeRequest(payload, signature)))
 
 
+def _call_as(tenant, service, payload, signature):
+    """The middleware runs a /t/{guid}/api/v1/callback/payment-webhook request inside that tenant."""
+    with tenant_scope(tenant):
+        return _call(service, payload, signature)
+
+
 def test_webhook_verified_with_the_tenant_secret_and_handled_in_its_scope(webhook_service, multi_tenant):
-    payload = _event({"order_id": "o1", TENANT_METADATA_KEY: "tenant-a"})
-    _call(webhook_service.service, payload, _sign(payload, "whsec_a"))
+    payload = _event({"order_id": "o1"})
+    _call_as(TENANT_A, webhook_service.service, payload, _sign(payload, "whsec_a"))
     assert len(webhook_service.tasks) == 1
     webhook_service.tasks[0]()  # the executor thread has no tenant: the task carries it
     assert webhook_service.handled == [("tenant-a", "payment_intent.succeeded")]
 
 
+def test_webhook_metadata_never_selects_the_tenant(webhook_service, multi_tenant):
+    payload = _event({"order_id": "o1", "tenant_guid": "tenant-b"})  # only the URL counts
+    _call_as(TENANT_A, webhook_service.service, payload, _sign(payload, "whsec_a"))
+    webhook_service.tasks[0]()
+    assert webhook_service.handled == [("tenant-a", "payment_intent.succeeded")]
+
+
 def test_webhook_signed_by_another_tenant_is_rejected(webhook_service, multi_tenant):
-    payload = _event({TENANT_METADATA_KEY: "tenant-a"})
+    payload = _event({"order_id": "o1"})
     with pytest.raises(HTTPException) as error:
-        _call(webhook_service.service, payload, _sign(payload, "whsec_b"))
+        _call_as(TENANT_A, webhook_service.service, payload, _sign(payload, "whsec_b"))
     assert error.value.status_code == 400 and error.value.detail == "Invalid signature"
     assert webhook_service.tasks == []
 
 
-def test_webhook_unknown_tenant_is_rejected(webhook_service, multi_tenant):
-    payload = _event({TENANT_METADATA_KEY: "nobody"})
-    with pytest.raises(HTTPException) as error:
-        _call(webhook_service.service, payload, _sign(payload, "whsec_a"))
-    assert error.value.status_code == 400 and error.value.detail == "Unknown tenant"
-
-
-def test_webhook_handled_event_without_tenant_is_rejected(webhook_service, multi_tenant):
+def test_webhook_without_tenant_fails(webhook_service, multi_tenant):
+    # Cannot happen behind the middleware (no /t/{guid}/ prefix -> 400 tenant_required); never guesses a tenant.
     payload = _event({"order_id": "o1"})
-    with pytest.raises(HTTPException) as error:
+    with pytest.raises(NoTenantError):
         _call(webhook_service.service, payload, _sign(payload, "whsec_a"))
-    assert error.value.detail == "Unknown tenant"
-
-
-def test_webhook_ignored_event_without_tenant_is_acknowledged(webhook_service, multi_tenant):
-    payload = _event({}, event_type="charge.succeeded")
-    _call(webhook_service.service, payload, "t=1,v1=bad")
     assert webhook_service.tasks == []
 
 
 def test_webhook_invalid_json_is_rejected(webhook_service, multi_tenant):
     with pytest.raises(HTTPException) as error:
-        _call(webhook_service.service, "not json", "t=1,v1=x")
+        _call_as(TENANT_A, webhook_service.service, "not json", _sign("not json", "whsec_a"))
     assert error.value.detail == "Invalid payload"
 
 
 def test_webhook_tenant_without_signing_secret(webhook_service, multi_tenant):
-    payload = _event({TENANT_METADATA_KEY: "tenant-no-keys"})
+    payload = _event({"order_id": "o1"})
     with pytest.raises(HTTPException) as error:
-        _call(webhook_service.service, payload, "t=1,v1=x")
+        _call_as(TENANT_NO_KEYS, webhook_service.service, payload, "t=1,v1=x")
     assert error.value.status_code == 500
 
 
