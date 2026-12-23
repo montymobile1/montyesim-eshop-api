@@ -41,10 +41,12 @@ SMTP_USE_TLS = os.getenv("SMTP_USE_TLS", "false").lower() in ("true", "1", "yes"
 USERNAME = os.getenv("SMTP_USERNAME", "<EMAIL>")
 PASSWORD = os.getenv("SMTP_PASSWORD", "<PASSWORD>")
 
-# Multi-tenant mode: a tenant's own email template is the tenant secret EMAIL_TEMPLATE_<NAME>, NAME being the
-# template file name without its extension, upper case, every character other than A-Z / 0-9 replaced by "_"
-# (otp_email.htm -> EMAIL_TEMPLATE_OTP_EMAIL). The value is the template's UTF-8 text, base64-encoded. A template
-# the tenant does not provide is read from the bundled files (EMAIL_TEMPLATES_PATH, default app/email_templates).
+# Multi-tenant mode: a tenant's own email template is named EMAIL_TEMPLATE_<NAME>, NAME being the template file
+# name without its extension, upper case, every character other than A-Z / 0-9 replaced by "_"
+# (otp_email.htm -> EMAIL_TEMPLATE_OTP_EMAIL). Templates are not secret: the tenant SETTING of that name holds the
+# template as plain HTML (UTF-8 text). For compatibility, a tenant SECRET of that name holding the base64-encoded
+# text is still read when no setting is present. A template the tenant does not provide is read from the bundled
+# files (EMAIL_TEMPLATES_PATH, default app/email_templates).
 EMAIL_TEMPLATE_SECRET_PREFIX = "EMAIL_TEMPLATE_"
 
 
@@ -341,12 +343,21 @@ def email_template_secret_key(template_name: str) -> str:
 
 
 def tenant_email_template_source(template_name: str) -> str | None:
-    """The current tenant's own text of a template (multi-tenant mode), or None: single-tenant mode, the tenant
-    provides none, or its value is not valid base64 UTF-8 (logged by key name, then the bundled file is used)."""
+    """The current tenant's own text of a template (multi-tenant mode), or None: single-tenant mode, or the tenant
+    provides none.
+
+    1. the tenant setting EMAIL_TEMPLATE_<NAME>: plain HTML, used as it is;
+    2. else the tenant secret of the same name: base64-encoded UTF-8 text (the earlier format, still accepted; a
+       value that is not valid base64 UTF-8 is logged by key name and skipped);
+    3. else None, and the bundled file is used.
+    """
     if _env_mode():
         return None
-    from app.tenancy import get_optional_tenant_secret
+    from app.tenancy import get_optional_tenant_secret, get_tenant_setting
     key = email_template_secret_key(template_name)
+    html = get_tenant_setting(key)
+    if html and html.strip():
+        return html
     encoded = get_optional_tenant_secret(key)
     if not encoded:
         return None

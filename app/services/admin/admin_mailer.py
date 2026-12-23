@@ -41,7 +41,7 @@ def brand() -> Dict[str, str]:
 def render(template_name: str, data: Dict[str, Any]) -> Optional[str]:
     """Like ``config.get_email_template`` (same folder setting) but an empty setting falls back to the
     templates of this checkout. Jinja auto-escaping is on: every value is HTML-escaped when rendered.
-    Multi-tenant mode: the current tenant's own copy of the template (EMAIL_TEMPLATE_<NAME> secret, see
+    Multi-tenant mode: the current tenant's own copy of the template (EMAIL_TEMPLATE_<NAME> setting as plain HTML, or the older base64 secret; see
     config.tenant_email_template_source) comes first; single-tenant mode: that loader finds nothing (None) and
     the file is used, as before."""
     from jinja2 import ChoiceLoader, Environment, FileSystemLoader, FunctionLoader, select_autoescape

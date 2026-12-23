@@ -56,6 +56,15 @@ EXEMPT_PATHS = frozenset({
 CALLBACK_PATHS = frozenset({"/bi/applink/v1.0/debit/notify"})   # LinkAja notify at the spec's root path
 CALLBACK_PREFIXES = ("/api/v1/callback/",)
 
+#: Scope key holding the request path as called, /t/{guid}/... included (set only when the prefix was present).
+ORIGINAL_PATH_KEY = "tenant_original_path"
+
+
+def original_request_path(scope) -> str:
+    """The path the caller used: with the /t/{guid}/ prefix when it had one, else the routed path."""
+    return scope.get(ORIGINAL_PATH_KEY) or scope.get("path") or ""
+
+
 TENANT_REQUIRED = "tenant_required"
 TENANT_NOT_FOUND = "tenant_not_found"
 TENANT_SUSPENDED = "tenant_suspended"
@@ -120,8 +129,10 @@ class TenantMiddleware:
         path = scope.get("path") or ""
         path_guid, route_path = split_tenant_path(path)
         if path_guid is not None:
-            # Route the request as if the prefix were not there (raw_path too: some code reads it).
-            scope = dict(scope, path=route_path, raw_path=route_path.encode("utf-8"))
+            # Route the request as if the prefix were not there (raw_path too: some code reads it). The path the
+            # caller really used is kept in ORIGINAL_PATH_KEY: a signature over the URL (LinkAja's notify signs
+            # its EndpointUrl) must be checked against /t/{guid}/..., not the stripped path.
+            scope = dict(scope, path=route_path, raw_path=route_path.encode("utf-8"), **{ORIGINAL_PATH_KEY: path})
 
         if scope.get("method") == "OPTIONS" or (path_guid is None and is_exempt_path(route_path)):
             await self.app(scope, receive, send)

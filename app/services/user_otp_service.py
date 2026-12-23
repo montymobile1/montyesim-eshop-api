@@ -8,15 +8,25 @@ from app.config import config
 from app.config.config import supabase_client
 from app.config.constants import ErrorMessages
 from app.config.db import DatabaseTables, ConfigKeysEnum
-from app.config.helper import get_config
+from app.config.helper import get_config, get_secret
 from app.exceptions import CustomException
 from app.models.app import UserOtpModel
 from app.repo.user_otp_repo import UserOtpRepo
+from app.tenancy import is_env_mode
+
+
+def _otp_hmac_secret() -> str:
+    """OTP_HMAC_SECRET: the environment value read at startup in single-tenant mode (exactly as before), the
+    current tenant's secret in multi-tenant mode (MissingSecretError naming the key when the tenant has none:
+    never the shared backend's value, never another client's)."""
+    if is_env_mode():
+        return config.OTP_HMAC_SECRET
+    return get_secret("OTP_HMAC_SECRET")
 
 
 def hash_otp(otp: str) -> str:
     """HMAC-SHA256 of the code, keyed with OTP_HMAC_SECRET, as 64 hex chars: the only form of a code stored."""
-    return hmac.new(config.OTP_HMAC_SECRET.encode("utf-8"), otp.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.new(_otp_hmac_secret().encode("utf-8"), otp.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class UserOtpService:

@@ -92,6 +92,7 @@ from app.services.integration.link_aja import (
 )
 from app.services.task_executor import TaskExecutor
 from app.tenancy import bind_current_tenant, current_tenant_or_none, is_env_mode, tenant_resource
+from app.tenancy.middleware import ORIGINAL_PATH_KEY, original_request_path
 
 
 def notify_success_body(approval_code: str) -> dict:
@@ -170,7 +171,12 @@ class LinkAjaCallbackService:
     async def __handle_callback(self, request: Request) -> JSONResponse:
         raw_body = await request.body()
         headers = dict(request.headers)
-        path = request.url.path
+        # Multi-tenant mode: LinkAja called /t/{guid}/..., and signs that path; the middleware stripped the prefix
+        # for routing but kept the original. Single-tenant mode: never set, so this is request.url.path as before.
+        path, request_url = request.url.path, str(request.url)
+        if ORIGINAL_PATH_KEY in request.scope:
+            path = original_request_path(request.scope)
+            request_url = str(request.url.replace(path=path))
         # The query string (?order_id=..., see return_url.py) only matters for
         # the signature's EndpointUrl. The order is always taken from the
         # signed body (originalPartnerReferenceNo), never from the query.
@@ -182,7 +188,7 @@ class LinkAjaCallbackService:
             # Fails closed: nothing below this line runs for an unauthenticated request.
             result = self.__link_aja_service.verify_callback(raw_body=raw_body, headers=headers,
                                                              request_path=path, query_string=query,
-                                                             request_url=str(request.url))
+                                                             request_url=request_url)
             ack = await self.process_verified_callback(result)
         except (LinkAjaException, CustomException) as exc:
             logger.error(f"[LinkAja] notify rejected: {exc.name}: {exc.details}")

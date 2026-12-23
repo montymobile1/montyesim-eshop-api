@@ -19,6 +19,7 @@ from app.i18n import translate, get_locale, set_locale
 from app.services.integration.link_aja import is_link_aja_enabled
 from app.services.scheduler_service import SchedulerService
 from app.tenancy.middleware import TenantMiddleware
+from app.tenancy.openapi import install_tenant_openapi
 
 
 @asynccontextmanager
@@ -171,3 +172,6 @@ esim_app.include_router(prefix=api_version, router=router)
 # LinkAja notify at the spec's root-level path (no API version prefix); same
 # handler as /api/v1/callback/linkaja. See app/api/v1/callback.py.
 esim_app.include_router(link_aja_notify_router, tags=["Callback"])
+
+# SaaS: in multi-tenant mode Swagger also asks for the tenant header (no change with TENANT_PROVIDER=env).
+install_tenant_openapi(esim_app)
