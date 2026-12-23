@@ -26,6 +26,10 @@ class TenantNotFoundError(LookupError):
     """No tenant matches the given GUID. The message never holds a secret."""
 
 
+class TenantSourceUnavailableError(RuntimeError):
+    """The tenant source (EM) has not answered since the backend started: tenants are not known yet (503)."""
+
+
 class NoTenantError(RuntimeError):
     """Code asked for the current tenant, but none is set and the provider has no default tenant."""
 

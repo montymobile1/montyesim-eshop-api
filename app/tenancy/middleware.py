@@ -12,7 +12,8 @@ Multi-tenant mode, two ways to name the tenant:
 
 Rules: Live -> the request runs for that tenant; Suspended -> 403 tenant_suspended, except callback paths
 (a payment already taken must still be completed); Draft / Archived / unknown -> 404 tenant_not_found;
-nothing names a tenant -> 400 tenant_required.
+nothing names a tenant -> 400 tenant_required; the tenant source (EM) has never answered since the backend
+started -> 503 tenant_source_unavailable (a "not found" would be wrong then).
 Callbacks get their tenant ONLY from the URL (lead decision): a callback without the /t/{tenant_guid}/ prefix
 (and without the header) is refused with 400 tenant_required; there is no lookup by payment metadata or MM Hub
 reseller ID. Only the health check and the API docs pass without a tenant.
@@ -34,7 +35,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.schemas.response import ResponseHelper
 from app.tenancy import is_env_mode
 from app.tenancy.context import tenant_scope
-from app.tenancy.models import TenantConfig, TenantStatus
+from app.tenancy.models import TenantConfig, TenantSourceUnavailableError, TenantStatus
 from app.tenancy.providers import get_tenant_provider
 
 DEFAULT_TENANT_HEADER = "X-Tenant-Id"
@@ -69,6 +70,7 @@ TENANT_REQUIRED = "tenant_required"
 TENANT_NOT_FOUND = "tenant_not_found"
 TENANT_SUSPENDED = "tenant_suspended"
 TENANT_MISMATCH = "tenant_mismatch"
+TENANT_SOURCE_UNAVAILABLE = "tenant_source_unavailable"
 
 
 def tenant_header_name() -> str:
@@ -156,7 +158,11 @@ class TenantMiddleware:
         if not guid:
             return _error(400, TENANT_REQUIRED, "Tenant required",
                           f"The {header} header is required"), None
-        tenant = await _find_tenant(guid)
+        try:
+            tenant = await _find_tenant(guid)
+        except TenantSourceUnavailableError:
+            return _error(503, TENANT_SOURCE_UNAVAILABLE, "Service unavailable",
+                          "Client settings are not available yet, try again shortly"), None
         if tenant is None or tenant.status in (TenantStatus.DRAFT, TenantStatus.ARCHIVED):
             return _error(404, TENANT_NOT_FOUND, "Tenant not found", "No active tenant matches the request"), None
         if tenant.status == TenantStatus.SUSPENDED and not is_callback_path(route_path):

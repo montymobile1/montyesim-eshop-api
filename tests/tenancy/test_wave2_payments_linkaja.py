@@ -284,6 +284,43 @@ def test_reconciliation_does_nothing_without_the_host_lock(multi_tenant):
     factory.assert_not_called()
 
 
+def test_job_starts_in_multi_tenant_mode_even_when_no_client_has_linkaja_yet(monkeypatch):
+    """A client may turn LinkAja on in EM later (or EM may not have answered at startup): the job is started,
+    and each run skips the clients with LinkAja off."""
+    from unittest.mock import patch
+    from app.services import link_aja_reconciliation_service as rec
+    set_tenant_provider(Provider(TENANT_OFF))
+    monkeypatch.delenv("LINKAJA_RECONCILE_ENABLED", raising=False)
+    try:
+        with patch.object(rec, "BackgroundScheduler") as scheduler:
+            assert rec.start_link_aja_reconciliation() is scheduler.return_value
+        scheduler.return_value.start.assert_called_once()
+        job = scheduler.return_value.add_job.call_args
+        assert isinstance(job.args[0].__self__, MultiTenantLinkAjaReconciliation)
+
+        set_tenant_provider(Provider())                       # EM not answered yet: no client at all
+        with patch.object(rec, "BackgroundScheduler") as scheduler:
+            assert rec.start_link_aja_reconciliation() is scheduler.return_value
+
+        monkeypatch.setenv("LINKAJA_RECONCILE_ENABLED", "false")   # the whole-backend switch still wins
+        with patch.object(rec, "BackgroundScheduler") as scheduler:
+            assert rec.start_link_aja_reconciliation() is None
+        scheduler.assert_not_called()
+    finally:
+        set_tenant_provider(None)
+
+
+def test_env_mode_job_still_needs_linkaja_enabled(monkeypatch):
+    from unittest.mock import patch
+    from app.services import link_aja_reconciliation_service as rec
+    set_tenant_provider(None)
+    monkeypatch.delenv("TENANT_PROVIDER", raising=False)
+    monkeypatch.setenv("LINKAJA_ENABLED", "false")
+    with patch.object(rec, "BackgroundScheduler") as scheduler:
+        assert rec.start_link_aja_reconciliation() is None
+    scheduler.assert_not_called()
+
+
 # --- status on read ---------------------------------------------------------------------------------------
 
 def test_status_on_read_flag_per_tenant(multi_tenant, monkeypatch):

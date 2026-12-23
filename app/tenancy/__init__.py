@@ -16,7 +16,7 @@ from typing import Optional
 
 from app.tenancy.context import bind_current_tenant, current_tenant, current_tenant_or_none, tenant_scope
 from app.tenancy.models import (EnvTenantConfig, NoTenantError, TenantConfig, TenantNotFoundError,
-                                TenantStatus)
+                                TenantSourceUnavailableError, TenantStatus)
 from app.tenancy.resources import reset_tenant_resources, tenant_resource
 from app.tenancy.providers import (EnvTenantProvider, TenantConfigProvider, get_tenant_provider,
                                    set_tenant_provider)
@@ -49,6 +49,7 @@ __all__ = [
     "TenantConfig",
     "TenantConfigProvider",
     "TenantNotFoundError",
+    "TenantSourceUnavailableError",
     "TenantStatus",
     "bind_current_tenant",
     "current_tenant",

@@ -4,9 +4,11 @@ TENANT_PROVIDER selects the source:
   env  (default) one tenant built from the environment: the current single-tenant behaviour, unchanged.
   file a local JSON file (TENANT_CONFIG_FILE, default config/tenants.local.json) holding several tenants,
        for development and tests of multi-tenant mode. See config/tenants.example.json.
-  Other sources (EM) are added behind the same interface.
+  em   Enterprise Manager's internal feed (BACKEND_MANAGER_URL, BACKEND_MANAGER_TOKEN), polled in the background:
+       see app/tenancy/em_provider.py.
 
-Every source other than env is wrapped in the caching registry (app/tenancy/registry.py) by get_tenant_provider().
+The file source is wrapped in the caching registry (app/tenancy/registry.py) by get_tenant_provider(); the em
+source keeps its own in-memory snapshot (self_caching) and is used as is.
 """
 
 import json
@@ -190,9 +192,15 @@ class FileTenantProvider:
         return None
 
 
+def _em_provider():
+    from app.tenancy.em_provider import EmTenantProvider  # late import: needs httpx and EM settings only here
+    return EmTenantProvider()
+
+
 _PROVIDERS = {
     "env": EnvTenantProvider,
     "file": FileTenantProvider,
+    "em": _em_provider,
 }
 
 _provider: Optional[TenantConfigProvider] = None
@@ -202,8 +210,8 @@ _provider_lock = threading.Lock()
 def get_tenant_provider() -> TenantConfigProvider:
     """The configured provider, built once (TENANT_PROVIDER, default "env").
 
-    The env provider is used as is (nothing cached, today's behaviour); any other source is wrapped in the
-    caching TenantRegistry.
+    The env provider is used as is (nothing cached, today's behaviour), and so is a source that caches itself
+    (em); the file source is wrapped in the caching TenantRegistry.
     """
     global _provider
     if _provider is None:
@@ -214,7 +222,7 @@ def get_tenant_provider() -> TenantConfigProvider:
                 if factory is None:
                     raise ValueError(f"Unknown TENANT_PROVIDER '{name}'. Known: {', '.join(sorted(_PROVIDERS))}")
                 source = factory()
-                if not isinstance(source, EnvTenantProvider):
+                if not isinstance(source, EnvTenantProvider) and not getattr(source, "self_caching", False):
                     from app.tenancy.registry import TenantRegistry  # late import: registry imports this module
                     source = TenantRegistry(source)
                 _provider = source

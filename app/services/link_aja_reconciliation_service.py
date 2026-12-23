@@ -322,8 +322,14 @@ class MultiTenantLinkAjaReconciliation:
 
 
 def start_link_aja_reconciliation() -> Optional[BackgroundScheduler]:
-    """Start the job when LinkAja is enabled; return None (and do nothing) otherwise."""
-    if not is_link_aja_enabled():
+    """Start the job when LinkAja is enabled; return None (and do nothing) otherwise.
+
+    Single-tenant mode: started only when LINKAJA_ENABLED is on, as before.
+    Multi-tenant mode: always started (unless LINKAJA_RECONCILE_ENABLED is off). Clients come and go and can turn
+    LinkAja on in EM at any time, and EM may not have answered yet at startup, so the choice cannot be made once
+    here: each run skips the clients whose LINKAJA_ENABLED is off.
+    """
+    if is_env_mode() and not is_link_aja_enabled():
         return None
     if not is_reconciliation_enabled():
         logger.info("[LinkAja] reconciliation job not started: LINKAJA_RECONCILE_ENABLED is false")
