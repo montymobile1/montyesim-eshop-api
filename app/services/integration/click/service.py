@@ -12,11 +12,13 @@ flow, Click calls us (Prepare, then Complete) after the customer opens the link.
 from datetime import datetime, timezone
 from typing import Optional
 
+from loguru import logger
+
 from .amount import CLICK_CURRENCY, RateLookup, resolve_usd_to_uzs_rate, to_click_amount
 from .config import ClickConfig
 from .exceptions import ClickDisabledException
 from .order_data import ClickOrderData
-from .payment_link import build_payment_link
+from .payment_link import build_payment_link, is_open_ended
 
 
 def database_usd_to_uzs_rate() -> Optional[float]:
@@ -82,6 +84,10 @@ class ClickService:
     def payment_link(self, order_id: str, quote: ClickOrderData) -> str:
         """The Click payment link for an order, carrying exactly the quoted amount."""
         self.ensure_payments_available()
+        if not is_open_ended(self.__config.return_url):
+            # Not fatal: the link still works, but Click may append to our last parameter.
+            logger.warning("[Click] CLICK_RETURN_URL should end with an empty parameter, e.g. "
+                           "'.../plans?order_id={order_id}&transaction_id=': Click appends to the end of it")
         return build_payment_link(
             service_id=self.__config.service_id,
             merchant_id=self.__config.merchant_id,

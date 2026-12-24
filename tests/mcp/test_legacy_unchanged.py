@@ -51,11 +51,13 @@ MCP_MODULES = {
 }
 
 
-#: The LinkAja payment method's additions to the OpenAPI document. They are
+#: The LinkAja and Click payment methods' additions to the OpenAPI document. They are
 #: listed explicitly so that anything else that changes still fails these tests.
 LINKAJA_PATHS = {
     "/api/v1/callback/linkaja",
     "/bi/applink/v1.0/debit/notify",
+    "/api/v1/callback/click/prepare",
+    "/api/v1/callback/click/complete",
 }
 #: The admin portal API is its own namespace (app/api/v1/admin); every path under it and only
 #: under it is new, and its schemas are all named Admin*.

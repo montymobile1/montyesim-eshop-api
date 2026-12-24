@@ -92,6 +92,7 @@
   "LINKAJA_CALLBACK_INVALID": "تم رفض إشعار LinkAja.",
   "CLICK_DISABLED": "مدفوعات Click غير متاحة.",
   "CLICK_CONFIGURATION_INVALID": "مدفوعات Click غير متاحة مؤقتًا. يرجى استخدام طريقة دفع أخرى.",
+  "CLICK_PAYMENT_NOT_COMPLETED": "لم تكتمل عملية الدفع عبر Click. يرجى المحاولة مرة أخرى.",
   "ADMIN_UNAUTHORIZED": "جلستك غير موجودة أو منتهية. يرجى تسجيل الدخول مرة أخرى.",
   "ADMIN_FORBIDDEN": "ليس لديك صلاحية لتنفيذ هذا الإجراء.",
   "ADMIN_NOT_FOUND": "السجل المطلوب غير موجود.",

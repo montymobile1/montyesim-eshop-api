@@ -10,7 +10,11 @@
 
     https://my.click.uz/app/webView?auth=true&hide_cross=false&show_header=true&url=<our page>
 
-  `url` must be URL-encoded and placed LAST, because Click appends to it. The whole
+  `url` must be URL-encoded and placed LAST, because Click appends to it (PDF table:
+  "Put it last so that transaction_id can be appended to it"; its example page ends with
+  "?transaction_id="). So our page should END with an empty parameter, e.g.
+  "https://<host>/plans?order_id={order_id}&transaction_id=": whatever Click appends
+  lands there, and `order_id` (filled in by us) stays intact. The whole
   WebView link is URL-encoded again as the value of `return_url`, so our page ends up
   encoded twice inside the payment link. The PDF's example shows exactly that ("%253A").
 
@@ -38,6 +42,12 @@ def _encode(value: str) -> str:
 def page_url_for_order(return_url_template: str, order_id: str) -> str:
     """Our page, with `{order_id}` replaced by the (encoded) order id."""
     return return_url_template.replace(ORDER_ID_PLACEHOLDER, _encode(order_id))
+
+
+def is_open_ended(return_url_template: str) -> bool:
+    """True when the template ends with an empty parameter ("...&transaction_id="), so a
+    value Click appends cannot change `order_id`."""
+    return return_url_template.endswith("=") and not return_url_template.endswith(ORDER_ID_PLACEHOLDER + "=")
 
 
 def webview_return_url(page_url: str) -> str:

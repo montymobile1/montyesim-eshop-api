@@ -29,6 +29,13 @@ ORDER_DATA_KEY = "click_payment"
 #: Reserved key for what a Click top-up needs at provisioning time.
 TOP_UP_DATA_KEY = "click_top_up"
 
+#: Columns written by the Prepare / Complete callbacks (the atomic pending ->
+#: success claim). Provisioning must never write them back from an in-memory
+#: order, or a stale copy would undo the claim or drop the stored quote. The same
+#: columns as LinkAja's, for the same reason (BundleService excludes them).
+CLAIM_OWNED_ORDER_FIELDS = frozenset(
+    {"payment_status", "payment_time", "callback_time", "payment_intent_code", "bundle_data"})
+
 
 class ClickOrderData(BaseModel):
     """The exact amount put in the Click payment link for an order, and how it was derived."""

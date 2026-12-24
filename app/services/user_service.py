@@ -33,7 +33,7 @@ from app.schemas.response import Response, ResponseHelper
 from app.services.bundle_service import BundleService
 from app.services.currency_service import CurrencyService
 from app.services.order_refund_service import OrderRefundService, RefundResult
-from app.services import link_aja_status_on_read
+from app.services import click_status_on_read, link_aja_status_on_read
 from app.services.integration.link_aja import LinkAjaPaymentRequest, embed_order_data, embed_top_up_iccid, \
     read_top_up_iccid
 from app.services.integration import click as click_payment
@@ -525,6 +525,11 @@ class UserBundleService:
             pending = await link_aja_status_on_read.checker().check(user_order)
             if pending is not None:
                 return pending
+        # Click orders only, with CLICK_ENABLED: 202 while pending, "not completed" after the timeout.
+        if click_status_on_read.applies_to(user_order):
+            pending = click_status_on_read.check(user_order)
+            if pending is not None:
+                return pending
         if user_order.payment_status != OrderStatusEnum.SUCCESS:
             raise CustomException(code=400, name=f"{ErrorMessages.PAYMENT_}{user_order.payment_status.upper()}",
                                   details=ErrorMessages.PAYMENT_FAILED)
@@ -566,11 +571,15 @@ class UserBundleService:
         A profile row belongs to the order that bought the eSIM, so a top-up order
         has none of its own. For a LinkAja top-up the eSIM is found by the iccid
         stored on the order when it was created (an unknown iccid matches nothing,
-        hence the 404). Every other order keeps the original lookup.
+        hence the 404). A Click top-up works the same way, with the iccid stored by
+        `__handle_click_payment`. Every other order keeps the original lookup.
         """
         if (user_order.payment_type == PaymentTypeEnum.LINK_AJA
                 and user_order.order_type == UserOrderType.BUNDLE_TOP_UP):
             return {"user_id": user.id, "iccid": read_top_up_iccid(user_order.bundle_data) or ""}
+        if (user_order.payment_type == PaymentTypeEnum.CLICK
+                and user_order.order_type == UserOrderType.BUNDLE_TOP_UP):
+            return {"user_id": user.id, "iccid": click_payment.read_top_up_iccid(user_order.bundle_data) or ""}
         return {"user_id": user.id, "user_order_id": user_order.id}
 
     async def get_order_history(self, user_id: str, page_index: int, page_size: int, x_currency: str,

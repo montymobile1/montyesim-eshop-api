@@ -284,11 +284,11 @@ class BundleService:
     def __order_update_data(user_order: UserOrderModel, payment_type: str) -> dict:
         """Columns `buy_bundle` writes back from the in-memory order.
 
-        A LinkAja order was already claimed (pending -> success) before provisioning, and
-        the claim owns these columns, so a stale in-memory copy must not overwrite them.
+        A LinkAja or Click order was already claimed (pending -> success) before provisioning,
+        and the claim owns these columns, so a stale in-memory copy must not overwrite them.
         """
         exclude = {"id"}
-        if payment_type == PaymentTypeEnum.LINK_AJA:
+        if payment_type in (PaymentTypeEnum.LINK_AJA, PaymentTypeEnum.CLICK):
             exclude |= CLAIM_OWNED_ORDER_FIELDS
         return user_order.model_dump(exclude=exclude)
 

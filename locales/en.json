@@ -92,6 +92,7 @@
   "LINKAJA_CALLBACK_INVALID": "The LinkAja notification was rejected.",
   "CLICK_DISABLED": "Click payments are not available.",
   "CLICK_CONFIGURATION_INVALID": "Click payments are temporarily unavailable. Please try another payment method.",
+  "CLICK_PAYMENT_NOT_COMPLETED": "Your Click payment was not completed. Please try again.",
   "ADMIN_UNAUTHORIZED": "Your session is missing or has expired. Please sign in again.",
   "ADMIN_FORBIDDEN": "You do not have permission to perform this action.",
   "ADMIN_NOT_FOUND": "The requested record was not found.",

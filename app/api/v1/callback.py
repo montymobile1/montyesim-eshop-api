@@ -110,6 +110,37 @@ async def link_aja_notify(request: Request):
     return await get_link_aja_callback_service().handle_callback(request)
 
 
+# Click Shop API callbacks. Built lazily like LinkAja's: most deployments never use Click.
+__click_service = None
+
+
+def get_click_callback_service():
+    global __click_service
+    if __click_service is None:
+        from app.services.click_callback_service import ClickCallbackService
+        __click_service = ClickCallbackService()
+    return __click_service
+
+
+@router.post("/click/prepare")
+async def click_prepare(request: Request):
+    """Click Prepare (action=0): "may I charge this order?". Set as the Prepare URL in merchant.click.uz.
+
+    Answers in Click's format (always HTTP 200, `error` 0 or a negative code), not the API
+    envelope. Fails closed: while Click is disabled or has no Secret Key, every request gets -1.
+    """
+    return await get_click_callback_service().handle_prepare(request)
+
+
+@router.post("/click/complete")
+async def click_complete(request: Request):
+    """Click Complete (action=1): "I charged, finalize the order". Set as the Complete URL.
+
+    Marks the order paid once (duplicates get -4) and provisions the eSIM after the reply.
+    """
+    return await get_click_callback_service().handle_complete(request)
+
+
 @router.post("/payment-webhook-fake")
 async def payment_webhook(request: Request):
     await service.handle_payment_webhook_fake(request)
