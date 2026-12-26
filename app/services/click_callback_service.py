@@ -32,10 +32,10 @@ their own code: a request we cannot authenticate is not a payment we know of.
 
 ## Provisioning failure after payment
 
-The customer has paid, so we still answer 0. The failure is flagged for manual
-review (`OrderRefundService.flag_hub_failure_for_review`), exactly like LinkAja:
-someone then cancels the payment from merchant.click.uz. No automatic Click
-refund exists yet.
+The customer has paid, so we still answer 0. The failure goes to
+`OrderRefundService.handle_click_hub_failure`: with CLICK_REFUND_ENABLED on and a
+definite failure, the payment is reversed through the Merchant API; otherwise it
+is flagged for manual review and cancelled from merchant.click.uz by hand.
 
 ## merchant_prepare_id / merchant_confirm_id
 
@@ -329,17 +329,16 @@ class ClickCallbackService:
             threading.Thread(target=task, name="click-provision", daemon=True).start()
 
     async def provision(self, order: UserOrderModel):
-        """Buy or top up through BundleService. The order is paid when this runs, so any
-        failure is flagged for manual review (refund from merchant.click.uz)."""
+        """Buy or top up through BundleService. The order is paid when this runs, so any failure goes
+        to OrderRefundService: an automatic Click reversal for a definite failure when
+        CLICK_REFUND_ENABLED is on, otherwise manual review (refund from merchant.click.uz)."""
         try:
             result = await self.__provision(order)
         except Exception as error:
-            self.__refunds().flag_hub_failure_for_review(order=order, payment_type=PaymentTypeEnum.CLICK,
-                                                         error=error)
+            self.__refunds().handle_click_hub_failure(order=order, failure=None, error=error)
             raise
         if isinstance(result, OrderFulfilmentFailedException):
-            self.__refunds().flag_hub_failure_for_review(order=order, payment_type=PaymentTypeEnum.CLICK,
-                                                         failure=result)
+            self.__refunds().handle_click_hub_failure(order=order, failure=result)
         return result
 
     async def __provision(self, order: UserOrderModel):

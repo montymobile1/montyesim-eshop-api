@@ -13,19 +13,25 @@ Rules
   payment webhook can no longer fulfil it.
   Card: full Stripe refund of the PaymentIntent (exactly what was captured: after promo, incl. tax)
   plus a full reversal of the Stripe Tax transaction. Wallet: the exact debited amount credited back.
+  Click (only with CLICK_REFUND_ENABLED): a Merchant API payment reversal of the whole payment.
+  Click refuses some reversals (wallet-balance payments, payments from an earlier month, UZCARD
+  rejections); those go to manual review.
 * Everything else is flagged for manual review and alerted: ambiguous Hub failures, DCB and LinkAja
-  (no automatic refund for them yet), and a wallet credit that errored (the balance may have moved).
+  (no automatic refund for them yet), Click while CLICK_REFUND_ENABLED is off, and a wallet credit
+  that errored (the balance may have moved).
 * Never twice: one `user_order_refund` row per order (primary key). The claim is
   INSERT ... ON CONFLICT DO NOTHING and every later change is conditional on the current status.
   The Stripe call also carries the idempotency key "refund-<order_id>".
 * A failed Stripe refund is left in status `failed`; support retries it with `retry_failed_refund`.
   The retry uses the same idempotency key, so a refund that did go through is not repeated.
+  A Click reversal with no usable answer (timeout, network) is also left `failed`: Click reverses
+  a payment only once, so a retry of a reversal that did go through is refused, never paid twice.
 
 Nothing in here raises to the caller: a refund problem is logged and alerted, and the caller's own
 response is unchanged.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Callable, Iterable, Optional, Tuple
 
@@ -44,6 +50,8 @@ from app.models.order_refund import UserOrderRefundModel
 from app.models.user import UserOrderModel
 from app.repo import UserOrderRepo, UserProfileBundleRepo, UserRepo
 from app.repo.order_refund_repo import OrderRefundRepo
+from app.services.integration.click import (ClickMerchantClient, ClickRefundConfig, LookupOutcome,
+                                            ReversalOutcome, read_order_data as read_click_quote)
 from app.services.task_executor import TaskExecutor
 from app.services.user_wallet_service import UserWalletService
 
@@ -65,13 +73,19 @@ class OrderRefundService:
 
     def __init__(self, refund_repo: OrderRefundRepo = None, user_order_repo: UserOrderRepo = None,
                  user_profile_bundle_repo: UserProfileBundleRepo = None, user_repo: UserRepo = None,
-                 user_wallet_service: UserWalletService = None, task_executor: TaskExecutor = None):
+                 user_wallet_service: UserWalletService = None, task_executor: TaskExecutor = None,
+                 click_refund_config: Callable[[], ClickRefundConfig] = None,
+                 click_client_factory: Callable[[ClickRefundConfig], ClickMerchantClient] = None):
         self.__refund_repo = refund_repo or OrderRefundRepo()
         self.__user_order_repo = user_order_repo or UserOrderRepo()
         self.__user_profile_bundle_repo = user_profile_bundle_repo or UserProfileBundleRepo()
         self.__user_repo = user_repo or UserRepo()
         self.__user_wallet_service = user_wallet_service or UserWalletService()
         self.__task_executor = task_executor or TaskExecutor()
+        # Read per refund (never cached), so the current tenant's Click values are used.
+        self.__click_refund_config = click_refund_config or ClickRefundConfig.from_env
+        self.__click_client_factory = click_client_factory or (lambda config: ClickMerchantClient(
+            merchant_user_id=config.merchant_user_id, secret_key=config.secret_key, base_url=config.api_url))
 
     # ------------------------------------------------------------------ entry points
 
@@ -90,6 +104,22 @@ class OrderRefundService:
         return self.__guarded(order, lambda: self.__handle(
             order, PaymentTypeEnum.WALLET, failure, error, {"amount": float(amount), "currency": currency}))
 
+    def handle_click_hub_failure(self, order: UserOrderModel, failure: Optional[OrderFulfilmentFailedException],
+                                 error: Optional[BaseException] = None) -> RefundResult:
+        """Click payment: the Hub call failed after payment. Automatic reversal only when
+        CLICK_REFUND_ENABLED is on (and the failure is definite); otherwise manual review, as before."""
+        def action() -> RefundResult:
+            if not self.__click_refund_config().enabled:
+                return self.__flag(order, PaymentTypeEnum.CLICK,
+                                   f"no automatic refund for Click (CLICK_REFUND_ENABLED is off); "
+                                   f"{self.__reason(failure, error)}")
+            quote = read_click_quote(order.bundle_data)
+            return self.__handle(order, PaymentTypeEnum.CLICK, failure, error, {
+                "payment_intent_id": order.payment_intent_code,
+                "amount": float(quote.amount) if quote else None,
+                "currency": quote.currency if quote else None})
+        return self.__guarded(order, action)
+
     def flag_hub_failure_for_review(self, order: UserOrderModel, payment_type: str,
                                     failure: Optional[OrderFulfilmentFailedException] = None,
                                     error: Optional[BaseException] = None) -> RefundResult:
@@ -98,7 +128,7 @@ class OrderRefundService:
             order, payment_type, f"no automatic refund for {payment_type}; {self.__reason(failure, error)}"))
 
     def retry_failed_refund(self, order_id: str) -> RefundResult:
-        """For support / admin: retry a refund left in status `failed` (Card only).
+        """For support / admin: retry a refund left in status `failed` (Card or Click).
 
         Re-claims failed -> pending atomically, then repeats the Stripe call with the same
         idempotency key, so concurrent retries or a refund that already went through cannot pay twice.
@@ -195,6 +225,8 @@ class OrderRefundService:
             return self.__refund_card(row)
         if row.payment_type == PaymentTypeEnum.WALLET:
             return self.__refund_wallet(row)
+        if row.payment_type == PaymentTypeEnum.CLICK:
+            return self.__refund_click(row)
         return self.__to_manual_review(row, f"no automatic refund for payment type {row.payment_type}")
 
     def __refund_card(self, row: UserOrderRefundModel) -> RefundResult:
@@ -222,6 +254,76 @@ class OrderRefundService:
         refunded = self.__mark_refunded(row, amount, currency, reference)
         self.__reverse_tax(refunded or row)
         return RefundResult.REFUNDED
+
+    def __refund_click(self, row: UserOrderRefundModel) -> RefundResult:
+        """Reverse the whole Click payment through the Merchant API.
+
+        REVERSED -> refunded. REJECTED (Click's own conditions: earlier month, wallet-balance payment,
+        UZCARD) -> manual review, a retry would not help. UNKNOWN (no usable answer) -> failed,
+        retryable: Click reverses a payment only once.
+        """
+        config = self.__click_refund_config()
+        if not config.enabled:
+            return self.__to_manual_review(row, "CLICK_REFUND_ENABLED is off; refund from merchant.click.uz")
+        missing = config.missing_settings()
+        if missing:
+            return self.__to_manual_review(row, f"Click refund settings missing: {', '.join(missing)}")
+        client = self.__click_client_factory(config)
+
+        # Ask Click for its payment_id by our order id instead of assuming which Shop API id it is.
+        payment_id, problem = self.__find_click_payment_id(client, config.service_id, row)
+        if payment_id is None:
+            return problem
+        if row.payment_intent_id and row.payment_intent_id != payment_id:
+            logger.info(f"[refund] order {row.order_id}: Click payment_id {payment_id} differs from the stored "
+                        f"click_trans_id {row.payment_intent_id}; using Click's payment_id")
+
+        result = client.reverse_payment(config.service_id, payment_id)
+        if result.outcome == ReversalOutcome.REVERSED:
+            self.__mark_refunded(row, row.amount, row.currency, f"Click reversal of payment {payment_id}")
+            return RefundResult.REFUNDED
+        if result.outcome == ReversalOutcome.REJECTED:
+            return self.__to_manual_review(
+                row, f"{result.detail}. Click reverses only completed card payments of the current month "
+                     f"(an earlier month only on the 1st); refund this one another way")
+        return self.__to_failed(row, f"Click reversal result unknown: {result.detail}")
+
+    def __find_click_payment_id(self, client: ClickMerchantClient, service_id: str,
+                                row: UserOrderRefundModel) -> Tuple[Optional[str], Optional[RefundResult]]:
+        """(payment_id, None), or (None, the refund result to return).
+
+        status_by_mti needs the payment day. Our times are the server's (UTC on our hosts) while Click
+        most likely counts days in Tashkent time (UTC+5), so the day of payment and its neighbours are
+        tried. No usable answer -> failed (retryable); Click knows no such payment -> manual review.
+        """
+        days = self.__click_payment_days(row)
+        if not days:
+            return None, self.__to_manual_review(row, "no payment date to look up the Click payment")
+        for day in days:
+            found = client.find_payment_id(service_id, row.order_id, day)
+            if found.outcome == LookupOutcome.FOUND:
+                return found.payment_id, None
+            if found.outcome == LookupOutcome.UNKNOWN:
+                return None, self.__to_failed(row, f"Click payment lookup failed: {found.detail}")
+        return None, self.__to_manual_review(
+            row, f"Click has no payment for this order on {', '.join(days)}; refund from merchant.click.uz")
+
+    def __click_payment_days(self, row: UserOrderRefundModel) -> list:
+        """The order's payment day, then the next and previous day, as "YYYY-MM-DD"."""
+        stamp = None
+        try:
+            order = self.__user_order_repo.get_by_id(row.order_id)
+            stamp = (order.payment_time or order.created_at) if order else None
+        except Exception as e:
+            logger.error(f"[refund] order {row.order_id}: could not read the order for its payment date: {e}")
+        stamp = stamp or row.created_at
+        if not stamp:
+            return []
+        try:
+            day = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).date()
+        except ValueError:
+            return []
+        return [(day + timedelta(days=offset)).isoformat() for offset in (0, 1, -1)]
 
     def __reverse_tax(self, row: UserOrderRefundModel) -> None:
         if not row.tax_transaction_id or row.tax_reversal_id:
@@ -348,13 +450,15 @@ class OrderRefundService:
             except Exception:
                 bundle_name = order.bundle_id or ""
         card = row.payment_type == PaymentTypeEnum.CARD
+        click = row.payment_type == PaymentTypeEnum.CLICK
         data = {
             "order_id": row.order_id,
             "bundle_name": bundle_name,
             "amount": amount_display or "the full amount",
-            "refunded_to": "Your card" if card else "Your wallet",
+            "refunded_to": "Your card" if card else "The card you paid with in Click" if click else "Your wallet",
             "timing": ("Card refunds usually appear on your statement within 5 to 10 business days."
-                       if card else "The amount is already available in your wallet."),
+                       if card else "The payment was cancelled in Click; it can take a few days to appear."
+                       if click else "The amount is already available in your wallet."),
         }
         language = lower(metadata.get("language", "en") or "en")
         template = get_email_template(f"order_refunded_email_{language}.htm") \

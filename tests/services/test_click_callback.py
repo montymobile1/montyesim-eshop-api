@@ -420,7 +420,7 @@ def test_provision_top_up_without_iccid_is_flagged_for_review():
     service, _ = _service(refunds=refunds)
     with pytest.raises(CustomException):
         asyncio.run(service.provision(_prepared_order(order_type=UserOrderType.BUNDLE_TOP_UP)))
-    assert refunds.flag_hub_failure_for_review.call_args.kwargs["payment_type"] == PaymentTypeEnum.CLICK
+    assert isinstance(refunds.handle_click_hub_failure.call_args.kwargs["error"], CustomException)
 
 
 def test_provision_failure_result_is_flagged_for_review():
@@ -429,7 +429,7 @@ def test_provision_failure_result_is_flagged_for_review():
     bundles.buy_bundle = AsyncMock(return_value=failure)
     service, _ = _service(bundle_service=bundles, refunds=refunds)
     assert asyncio.run(service.provision(_prepared_order())) is failure
-    assert refunds.flag_hub_failure_for_review.call_args.kwargs["failure"] is failure
+    assert refunds.handle_click_hub_failure.call_args.kwargs["failure"] is failure
 
 
 def test_claim_owned_columns_are_not_written_back_for_click_orders():

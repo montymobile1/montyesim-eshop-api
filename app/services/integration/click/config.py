@@ -109,6 +109,44 @@ class ClickConfig:
                 details="Click configuration is invalid: CLICK_SERVICE_ID and CLICK_MERCHANT_ID must be numbers")
 
 
+@dataclass(frozen=True)
+class ClickRefundConfig:
+    """Automatic refunds through the Merchant API (payment reversal). Off unless CLICK_REFUND_ENABLED.
+
+    Without it, a paid order that cannot be delivered is flagged for manual review and refunded
+    from merchant.click.uz by hand, as before.
+    """
+
+    enabled: bool = False
+    service_id: str = ""
+    # Issued by Click for Merchant API access; not one of the three contract values.
+    merchant_user_id: str = ""
+    # The Merchant API digest uses the service's secret key (CLICK_SECRET_KEY). Never log it.
+    secret_key: str = ""
+    api_url: str = ""
+
+    def __repr__(self) -> str:
+        return (f"ClickRefundConfig(enabled={self.enabled}, service_id={self.service_id!r}, "
+                f"merchant_user_id={self.merchant_user_id!r}, secret_key={'***' if self.secret_key else ''!r}, "
+                f"api_url={self.api_url!r})")
+
+    @classmethod
+    def from_env(cls) -> "ClickRefundConfig":
+        return cls(
+            enabled=_setting("CLICK_REFUND_ENABLED").lower() in TRUTHY,
+            service_id=_setting("CLICK_SERVICE_ID"),
+            merchant_user_id=_setting("CLICK_MERCHANT_USER_ID"),
+            secret_key=(get_optional_tenant_secret("CLICK_SECRET_KEY") or "").strip(),
+            api_url=_setting("CLICK_MERCHANT_API_URL"),
+        )
+
+    def missing_settings(self) -> List[str]:
+        """Names (never values) of what an automatic reversal cannot run without."""
+        required = {"CLICK_SERVICE_ID": self.service_id, "CLICK_MERCHANT_USER_ID": self.merchant_user_id,
+                    "CLICK_SECRET_KEY": self.secret_key}
+        return sorted(name for name, value in required.items() if not value)
+
+
 def click_config() -> ClickConfig:
     """Convenience accessor mirroring the project's other config helpers."""
     return ClickConfig.from_env()

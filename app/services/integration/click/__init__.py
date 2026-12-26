@@ -10,9 +10,11 @@ shop_errors here; the flow itself in app/services/click_callback_service.py).
 """
 
 from .amount import CLICK_CURRENCY, RATE_SOURCE_DB, RATE_SOURCE_ENV, resolve_usd_to_uzs_rate, to_click_amount
-from .config import ClickConfig, click_config, is_click_enabled
+from .config import ClickConfig, ClickRefundConfig, click_config, is_click_enabled
 from .exceptions import ClickConfigurationException, ClickDisabledException, ClickException
 from .dto import ClickCallbackRequest, form_fields, parse_callback_form
+from .merchant_api import (ClickMerchantClient, LookupOutcome, LookupResult, ReversalOutcome, ReversalResult,
+                           auth_header)
 from .order_data import (
     CLAIM_OWNED_ORDER_FIELDS,
     ORDER_DATA_KEY,
@@ -48,6 +50,13 @@ __all__ = [
     "ORDER_DATA_KEY",
     "TOP_UP_DATA_KEY",
     "ClickConfig",
+    "ClickMerchantClient",
+    "ClickRefundConfig",
+    "LookupOutcome",
+    "LookupResult",
+    "ReversalOutcome",
+    "ReversalResult",
+    "auth_header",
     "ClickConfigurationException",
     "ClickDisabledException",
     "ClickException",
